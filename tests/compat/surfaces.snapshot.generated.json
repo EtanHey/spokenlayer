@@ -178,7 +178,9 @@
     "qwen3-lora-preflight",
     "list-jobs",
     "watch",
-    "migrate-data"
+    "migrate-data",
+    "live",
+    "live-bench"
   ],
   "bin": {
     "spokenlayer": "./src/cli.ts",

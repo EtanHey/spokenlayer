@@ -9,6 +9,11 @@
     "api": "public re-exports only; nothing inside the repo imports it"
   },
   "files": {
+    "src/plan/live.ts": {"layer": 1, "area": "plan", "owner": "LIVE-SPEECH"},
+    "src/live/config.ts": {"layer": 4, "area": "service", "owner": "LIVE-SPEECH"},
+    "src/live/server.ts": {"layer": 4, "area": "service", "owner": "LIVE-SPEECH"},
+    "src/pipelines/live-speech.ts": {"layer": 3, "area": "pipelines", "owner": "LIVE-SPEECH"},
+    "scripts/live-bench.ts": {"layer": 5, "area": "dev", "owner": "LIVE-SPEECH"},
     "src/engine/conformance/broken-spk-fresh-attempt.ts": {"layer": 5, "area": "surfaces", "owner": "P2.FU3"},
     "src/engine/conformance/broken-spk-05e.ts": {"layer": 5, "area": "surfaces", "owner": "P2.S3bc"},
     "src/engine/conformance/throwing-variants.ts": {"layer": 5, "area": "surfaces", "owner": "P2.S7f"},

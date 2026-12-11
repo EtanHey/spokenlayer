@@ -42,6 +42,8 @@ Usage:
   spokenlayer list-jobs
   spokenlayer watch <job-id>
   spokenlayer migrate-data [--dry-run] [--json]
+  spokenlayer live [--port 8890] [--profile <name>] [--allow-origin <origin>] [--policy whole|breathing|short-first|buffered] [--later-seconds 13.5] [--no-split-under-seconds 12] [--first-words 8] [--max-words 24] [--min-words 3] [--audio-format mp3|wav] [--no-cache]
+  spokenlayer live-bench [--corpus <file>] [--url http://127.0.0.1:8890] [--out <dir>] [--label <name>] [--warmup] [--audio-dir <dir>]
 
 All persistent state is under SPOKENLAYER_DATA_DIR or ~/.spokenlayer. While ~/.spokenlayer is absent,
 an existing ~/.narrationlayer is used in place. migrate-data copies ~/.narrationlayer, ~/.config/narrationlayer
@@ -281,6 +283,58 @@ export async function main() {
   const json = hasFlag(args, "--json");
   const open = hasFlag(args, "--open");
   switch (command) {
+    case "live": {
+      const { resolveLiveConfig } = await import("./live/config.js");
+      const { createLiveSynthesizer } = await import("./pipelines/live-speech.js");
+      const { createLiveServer } = await import("./live/server.js");
+      const port = Number(flagValue(args, "--port") ?? 8890);
+      const firstWords = Number(flagValue(args, "--first-words") ?? 8);
+      const maxWords = Number(flagValue(args, "--max-words") ?? 24);
+      const minWords = Number(flagValue(args, "--min-words") ?? 3);
+      const policy = flagValue(args, "--policy") ?? "buffered";
+      const laterWords = flagValue(args, "--later-words") === undefined ? undefined : Number(flagValue(args, "--later-words"));
+      const laterSeconds = Number(flagValue(args, "--later-seconds") ?? (laterWords === undefined ? 13.5 : laterWords * 0.344));
+      const noSplitUnderSeconds = Number(flagValue(args, "--no-split-under-seconds") ?? 12);
+      const audioFormat = flagValue(args, "--audio-format") ?? "mp3";
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1..65535");
+      if (!Number.isInteger(firstWords) || firstWords < 1 || firstWords > 24) throw new Error("--first-words must be 1..24");
+      if (!Number.isInteger(maxWords) || maxWords < 10 || maxWords > 24) throw new Error("--max-words must be 10..24");
+      if (!Number.isInteger(minWords) || minWords < 1 || minWords > 3) throw new Error("--min-words must be 1..3");
+      if (laterWords !== undefined && (!Number.isInteger(laterWords) || laterWords < 24 || laterWords > 240)) throw new Error("--later-words must be 24..240");
+      if (policy !== "whole" && policy !== "breathing" && policy !== "short-first" && policy !== "buffered") throw new Error("Invalid live piece policy");
+      if (audioFormat !== "wav" && audioFormat !== "mp3") throw new Error("--audio-format must be wav or mp3");
+      if (!Number.isFinite(laterSeconds) || laterSeconds < 8 || laterSeconds > 90) throw new Error("--later-seconds must be 8..90");
+      if (!Number.isFinite(noSplitUnderSeconds) || noSplitUnderSeconds < 0 || noSplitUnderSeconds > 60) throw new Error("--no-split-under-seconds must be 0..60");
+      const config = await resolveLiveConfig(flagValue(args, "--profile"));
+      const cache = !hasFlag(args, "--no-cache");
+      const synthesis = createLiveSynthesizer(config, cache, audioFormat);
+      const originFlags = args.flatMap((arg, index) => arg === "--allow-origin" ? [args[index + 1] ?? ""]
+        : arg.startsWith("--allow-origin=") ? [arg.slice("--allow-origin=".length)] : []);
+      const origins = originFlags.length ? originFlags : readEnv("LIVE_ORIGINS")?.split(",").map(origin => origin.trim());
+      const live = createLiveServer({ port, profile: config.profile, origins, plan: { ...config.params, policy, firstWords, maxWords, minWords, laterSeconds, noSplitUnderSeconds },
+        synthesize: synthesis.render, cached: cache ? synthesis.cached : undefined,
+        warmup: synthesis.warmup, health: synthesis.health });
+      process.stdout.write(JSON.stringify({ url: `http://127.0.0.1:${live.server.port}`, profile: config.profile, policy, firstWords, maxWords, minWords, laterSeconds, noSplitUnderSeconds, audioFormat }) + "\n");
+      const stopped = Promise.withResolvers<void>();
+      let stopping = false;
+      const stop = () => {
+        if (stopping) return;
+        stopping = true;
+        void live.stop().finally(() => stopped.resolve());
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+      await stopped.promise;
+      process.removeListener("SIGINT", stop);
+      process.removeListener("SIGTERM", stop);
+      break;
+    }
+    case "live-bench": {
+      const { runLiveBench } = await import("../scripts/live-bench.js");
+      await runLiveBench({ corpus: flagValue(args, "--corpus"), url: flagValue(args, "--url"), out: flagValue(args, "--out"),
+        label: flagValue(args, "--label"), warmup: hasFlag(args, "--warmup"), warmupOverlap: hasFlag(args, "--warmup-overlap"), audioDir: flagValue(args, "--audio-dir") });
+      break;
+    }
     case "check-take": {
       const sent = flagValue(args, "--sent");
       const words = flagValue(args, "--words");

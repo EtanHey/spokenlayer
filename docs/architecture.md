@@ -107,6 +107,19 @@ The hosted `test` workflow (`.github/workflows/test.yml`) runs `bun test`,
 
 ## The two render paths
 
+Live read-aloud (`spokenlayer live`) is a separate service under `src/live/`.
+It resolves the same private clone profiles and uses the local runner's synthesis
+transport, but sends planned pieces directly rather than rendering and discarding
+a whole take. Its content-hash cache has a `live-v1` namespace: unchecked live
+pieces must never replace checked offline takes. Warmup checks residency first;
+its optional tiny synthesis bypasses the cache because replay cannot load a model.
+A machine-wide FIFO in this server holds each client's playback slot as well as
+synthesis: cached audio cannot bypass another speaker. Native client IDs (or
+browser Origins) scope replacement and Stop. Delivery starts the conservative
+duration clock; a client's play-end acknowledgement releases the slot sooner.
+The synthesizer queues only daemon calls, so local post-processing overlaps the
+next generation. Neither offline render path nor its render version changes.
+
 Job path: `spokenlayer render <job-id>` or the MCP render tool calls
 `renderJob` in `src/service.ts`, which loads the job (`src/job-store.ts`),
 resolves the renderer config from the voice profile (`src/profiles.ts`) unless

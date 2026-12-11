@@ -86,6 +86,116 @@ Use `--json` with `doctor`, `create-job`, `render`, `bakeoff-create`,
 `qwen3-lora-prepare`, and `qwen3-lora-preflight` for machine-readable stdout.
 `status`, `result`, `dashboard`, and `list-jobs` always emit JSON.
 
+### Live speech
+
+For read-aloud in any local client, start a loopback server with a registered Qwen3
+clone profile. Profile and bearer-token resolution stays in this process:
+
+```bash
+spokenlayer live --profile <name> --port 8890
+```
+
+The default profile is `SPOKENLAYER_LIVE_PROFILE`, or the `qwen3-voice` template
+(which needs real local reference configuration). Use `SPOKENLAYER_PROFILES_FILE`
+to load profiles outside this checkout. The daemon must already be available;
+the live server never starts or reconfigures it. Nothing plays on the server.
+
+Only `127.0.0.1:<port>` and `localhost:<port>` Host headers are accepted. Requests
+with an Origin must use an exact configured origin (defaults: `t3code://app` and
+`t3code-dev://app`). Repeat `--allow-origin <origin>`, or set the comma-separated
+`SPOKENLAYER_LIVE_ORIGINS`, to replace those defaults. Native clients and
+desktop shells that omit Origin receive `Access-Control-Allow-Origin: *`,
+including on preflight, and still need an allowed Host. The server rejects
+`Origin: null` from opaque origins and never allows CORS credentials.
+Use `http://127.0.0.1:<port>`; the server binds IPv4 loopback.
+
+| Request | Result |
+|---|---|
+| `GET /v1/health` | `200 {ok, warm, profile, version}`; `warm` observes daemon model residency. `503` if unavailable. |
+| `POST /v1/warmup` | `200 {ok: true, warm}` after a health probe. Only an unloaded daemon needs a tiny synthesis, once per unloaded episode; failed attempts are throttled for 60 seconds. Speak preempts it. Concurrent calls share it. `502` on failure. |
+| `POST /v1/speak` with `{text, format: "plain"\|"markdown"}` | `202 {id, pieces: [{index, text, padAfterSeconds}]}` immediately, reserving FIFO synthesis and playback order across clients. |
+| `POST /v1/prefetch` with the same body as Speak | `202 {status:"ready"}` once the opening piece is cached. It stays outside the playback queue. A newer prefetch from the same client or a Speak job starting synthesis can drop it (`202 {status:"dropped"}`). While Speak is synthesizing or caching is disabled it returns `202 {status:"skipped"}`. |
+| `GET /v1/speak/:id/piece/:n` | Waits for complete `audio/wav` or `audio/mpeg`, selected with `--audio-format`; `404` for unknown/expired IDs or out-of-range indices, `410` after Stop, `422 {skip:true, reason, index}` after two duration, deadline or generation-limit failures, `502` on other synthesis failure. |
+| `DELETE /v1/speak/:id` | `204`, including repeat cancellation. Stops all jobs owned by the calling client, aborting active synthesis and releasing waiting GETs. Other clients keep their place. |
+| `POST /v1/speak/:id/play-end` | `204` releases the playback slot after the client finishes playing. Queued jobs return `409`. |
+| `GET /v1/speak/:id/events` | `200 text/event-stream`: `queued` with `position` (zero for active) and `speakingClient`, then `piece-ready` with index, text, pad, duration, synthesis time and cache state; `piece-failed` with index, text, pad, a short excerpt, and reason `duration` or `generation-limit` for skipped pieces; then `done` for synthesis completion, `cancelled` or `error`. Set `?playback=1` to keep the stream open after `done`. Without it, the stream ends at `done` and reconnecting with its terminal `Last-Event-ID` gets `204`. Unknown IDs return `404`, cancelled IDs `410`. |
+
+The client plays pieces in index order and inserts `padAfterSeconds` as silence.
+Markdown code blocks are omitted, then the usual speech normalization and
+profile breathing pauses apply. Text predicted at twelve seconds or less is kept
+whole by default. Longer replies open at the first clause or sentence boundary
+within roughly four to fourteen words; a nearby conjunction or line boundary is
+preferred over a word-count fallback, and tiny openings merge forward. Later
+pieces group sentences toward 13.5 predicted seconds (0.0593 seconds per
+character, with a 0.344 seconds per word floor), with a thirty-second maximum.
+When a sentence exceeds that maximum, the best available natural break is used
+before falling back to a word boundary. Paragraphs may share a piece: the server
+assembles their audio with at least one second of internal silence. A paragraph
+at a piece boundary retains its client-inserted pad. Punctuation stays in the
+synthesis text.
+`--later-seconds` tunes the continuation target. `--no-split-under-seconds` tunes
+the twelve-second threshold; zero disables it. `--later-words` remains a comparison
+alias, converted to seconds at the corpus word rate. MP3 is the default transport.
+`--first-words` sets the opening's word-count fallback, and `--audio-format mp3|wav`
+and `--policy whole|breathing|short-first|buffered` support silent comparisons.
+`--max-words` and `--min-words` apply only to the legacy breathing/short-first
+clause policies. The thirty-second duration bound applies to buffered planning;
+`whole` intentionally bypasses splitting for benchmark comparisons.
+This path skips offline word checks and timing recognition. A duration-implausible
+or timed-out piece gets one fresh retake. The daemon exposes no generation-start
+acknowledgement, so the first attempt allows sixty seconds for external queue wait
+in addition to three times predicted audio duration, with a twenty-second minimum
+and the profile timeout as its ceiling. A retry gets the full profile timeout.
+These are transport bounds, not measured generation time. If both fail, no audio
+is served for that piece: clients skip it on `piece-failed` or HTTP `422` and
+continue. This coarse screen does not check words or pronunciation.
+
+Live pieces use model-aware content-hash keys in a separate `tts-cache/live-v1`
+namespace, so they cannot replace checked offline takes. The cache is capped at
+64 MiB, evicting the least recently read audio and its receipt first. `--no-cache`
+measures fresh synthesis. Cache hits bypass daemon health and synthesis, but
+still wait for their playback slot. The last known model identity is persisted
+with the cache and refreshed by health probes; it remains a synthesis pin.
+MP3 without profile processing is measured directly from complete MP3 frames;
+other formats and EQ/tempo/loudness settings use ffmpeg. Only daemon calls occupy
+the synthesis FIFO; conversion, probing and cache writes can overlap the next call.
+
+Each browser Origin identifies one client. Native clients send a stable
+`X-SpokenLayer-Client` header on every request; omitted IDs share `local`.
+`X-SpokenLayer-Client-Name` optionally supplies a display name for queue events.
+These headers identify queue ownership, not authentication. Job endpoints require
+the creating client identity. Speak replaces that client's queued and active jobs;
+other clients stay FIFO without preemption, including cached replays.
+
+The server withholds a queued job's audio and piece-ready events until the
+previous client's playback slot ends. Playback clients keep `/events?playback=1`
+open through pauses and speed changes, including after `done`. They play pieces
+in index order, insert the pads and POST `play-end` after the final audio finishes
+or DELETE to stop. If the stream disconnects, an open piece request or a
+reconnection within 30 seconds keeps the job alive. An active slot expires after
+30 minutes, even with the stream open.
+
+Clients using only finite progress streams or piece requests have a duration-based
+fallback. With no requests open, a fully delivered job releases after its
+projected playback time (audio, pads and 500 milliseconds per piece); a partially
+delivered job gets another 30 seconds beyond the delivered tail to request more.
+
+Invalid requests return `400`, non-JSON speak bodies `415`, disallowed Host/Origin
+`403`, bodies above 64 KiB `413`, and a full queue `429`. Retained jobs expire ten minutes after last access; active playback stays protected by its playback/abandonment timers. At most
+eight are retained. The server binds only to IPv4 loopback: it is for a client on
+the same machine. SSE reconnects can use `Last-Event-ID` to resume after a piece;
+late subscribers receive ready pieces and synthesis completion. Word timing and
+microphone streaming are not part of this API.
+
+`spokenlayer live-bench --out <dir> --label <name> [--warmup|--warmup-overlap] [--audio-dir <dir>]`
+silently requests a fixed five-text corpus and writes JSON plus `TABLE.md`.
+`--corpus <file>` accepts an array of strings or `{name, text, format}` objects.
+TTFS measures the speak request through the first complete piece download;
+The overlap option sends warmup concurrently with the first Speak.
+Gaps simulate playback from all concurrently requested piece completion times,
+WAV durations and pads. This is a transport measurement and duration plausibility
+screen, without speaker playback or a pronunciation/voice-quality verdict.
+
 ### Take checks for narration builds
 
 Run `spokenlayer check-take <wav> --sent <text-file> --words <words.json> --voice <id> --pitch-ceiling <hz>` after synthesis and recognition (ffmpeg required). It prints a JSON verdict and exits 0 on pass, 1 for a failing take, or 2 for usage, input or decode errors. Supply spoken text and an array of `{word, start, end}` recognition records. The first-word screen lowercases and removes everything except ASCII letters and digits, skips leading symbol-only tokens, searches only the first three recognised tokens, accepts a word split across consecutive tokens, and matches English number words to digits in either direction (up to three tokens). This screens recognition rather than proving an acoustic omission. The build supplies each voice's pitch ceiling from that voice's controls; there is no global default. Pitch uses a dependency-free YIN difference estimator at 8 kHz, 64 ms frames, 10 ms hop, 65–450 Hz and threshold 0.2. Only full nonoverlapping one-second windows with at least ten voiced frames are judged; skipped windows have a null median. JSON reports all full windows and those above the ceiling. No judged windows fails the combined verdict. Octave and recognition errors remain possible; the build owns regeneration.

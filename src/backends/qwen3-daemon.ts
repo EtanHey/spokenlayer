@@ -8,6 +8,24 @@ export interface Qwen3Synthesis {
   loraApplied: unknown;
 }
 
+function daemonHeaders(args: { authToken: string }) {
+  return { "Content-Type": "application/json", Authorization: `Bearer ${args.authToken}` };
+}
+
+export async function readQwen3Health(args: { daemonUrl: string; authToken: string }) {
+  const response = await fetch(`${args.daemonUrl.replace(/\/+$/, "")}/health`, {
+    headers: daemonHeaders(args),
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!response.ok) throw new Error("Daemon health unavailable");
+  const body: unknown = await response.json();
+  if (body === null || typeof body !== "object" || !("model_loaded" in body) || typeof body.model_loaded !== "boolean") {
+    throw new Error("Invalid daemon health");
+  }
+  return { warm: body.model_loaded,
+    model: "model_path" in body && typeof body.model_path === "string" ? body.model_path.split("/").at(-1) : undefined };
+}
+
 type Failure =
   | { kind: "http"; status: number; body: string; statusText: string }
   | { kind: "missing-audio"; payload: unknown }
@@ -38,10 +56,7 @@ export async function synthesizeQwen3(args: {
     try {
       response = await (args.fetchImpl ?? fetch)(args.url, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${args.authToken}`,
-        },
+        headers: daemonHeaders(args),
         body: JSON.stringify(args.body),
         signal: controller.signal,
       });
