@@ -3,12 +3,14 @@ import { createLiveServer } from "../src/live/server";
 import { startCloneStream } from "../src/backends/clone-stream-client";
 import type { StubScenario } from "./fixtures/voicelayer-stream/scripts/clone-stream-stub";
 
-let child: ReturnType<typeof Bun.spawn>;
-let daemonUrl: string;
-beforeAll(async () => {
+async function stopChild(child: ReturnType<typeof Bun.spawn>) {
+  child.kill();
+  const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
+  try { await child.exited; } finally { clearTimeout(timer); }
+}
+async function launchStub(pace: number) {
   const proc = Bun.spawn([process.execPath, import.meta.dir + "/fixtures/voicelayer-stream/scripts/clone-stream-stub.ts",
-    "--port", "0", "--pace", "1"], { stdout: "pipe", stderr: "ignore" });
-  child = proc;
+    "--port", "0", "--pace", String(pace)], { stdout: "pipe", stderr: "ignore" });
   const reader = proc.stdout.getReader();
   const timer = setTimeout(() => void reader.cancel(), 3000);
   try {
@@ -20,34 +22,40 @@ beforeAll(async () => {
     }
     const url = banner.match(/listening on (http:\/\/[^ ]+)/)?.[1];
     if (!url) throw new Error("Missing stub URL");
-    daemonUrl = url;
-  } finally { clearTimeout(timer); reader.releaseLock(); }
-});
-afterAll(async () => {
-  child.kill();
-  const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
-  try { await child.exited; } finally { clearTimeout(timer); }
-});
+    return { url, stop: () => stopChild(proc) };
+  } catch (error) { await stopChild(proc); throw error; }
+  finally { clearTimeout(timer); reader.releaseLock(); }
+}
+let stub: Awaited<ReturnType<typeof launchStub>>;
+beforeAll(async () => { stub = await launchStub(1); });
+afterAll(async () => { await stub?.stop(); });
 
 const playbackFormat = "pcm-ndjson-v1";
-function service(lookahead = true, scenario: StubScenario | ((text: string) => StubScenario) = "ok") {
+function service(lookahead = true, scenario: StubScenario | ((text: string) => StubScenario) = "ok",
+  policy: "breathing" | "whole" = "breathing", daemonUrl = stub.url) {
   const calls: { id: string; method: string; text?: string; priority?: string }[] = [];
   const completions: ReturnType<typeof startCloneStream>["done"][] = [];
+  const blocked = Promise.withResolvers<number>();
   const patched = Promise.withResolvers<{ state: string; priority: string }>();
-  const live = createLiveServer({ port: 0, profile: "fixture", plan: { policy: "breathing" },
+  const live = createLiveServer({ port: 0, profile: "fixture", plan: { policy },
     synthesize: async () => { throw new Error("Unexpected legacy synthesis"); }, health: async () => ({ warm: true }),
     pcm: { lookahead, start: (text, priority, onAudio, onStart, signal) => {
       const attempt = startCloneStream({
-      daemonUrl, authToken: "fixture", body: { text }, priority, onAudio, onStart, signal,
-      fetchImpl: async (url, init) => {
-        const body = init.method === "POST" ? JSON.parse(String(init.body)) : {};
-        calls.push({ id: body.request_id ?? url.split("/").pop(), method: init.method!, text: body.text, priority: body.priority });
-        const headers = new Headers(init.headers);
-        headers.set("X-Stub-Scenario", typeof scenario === "string" ? scenario : scenario(text));
-        const res = await fetch(url, { ...init, headers });
-        if (init.method === "PATCH") patched.resolve(await res.clone().json() as { state: string; priority: string });
-        return res;
-      },
+        daemonUrl, authToken: "fixture", body: { text }, priority, onStart, signal,
+        onAudio(frame) {
+          const space = onAudio(frame);
+          if (space) blocked.resolve((frame.sampleOffset + frame.pcm.length) * 2);
+          return space;
+        },
+        fetchImpl: async (url, init) => {
+          const body = init.method === "POST" ? JSON.parse(String(init.body)) : {};
+          calls.push({ id: body.request_id ?? url.split("/").pop(), method: init.method!, text: body.text, priority: body.priority });
+          const headers = new Headers(init.headers);
+          headers.set("X-Stub-Scenario", typeof scenario === "string" ? scenario : scenario(text));
+          const res = await fetch(url, { ...init, headers });
+          if (init.method === "PATCH") patched.resolve(await res.clone().json() as { state: string; priority: string });
+          return res;
+        },
       });
       completions.push(attempt.done);
       return attempt;
@@ -64,7 +72,7 @@ function service(lookahead = true, scenario: StubScenario | ((text: string) => S
     expect(job.playbackFormat).toBe(playbackFormat);
     return "speak/" + job.id;
   };
-  return { ...live, calls, api, create, completions, patched: patched.promise };
+  return { ...live, calls, api, create, completions, blocked: blocked.promise, patched: patched.promise };
 }
 
 async function* records(res: Response) {
@@ -198,7 +206,7 @@ test("a truncated upstream delivers one visible error and closes the audio respo
 test("a queued prefetch is promoted in place and an obsolete prefetch is deleted", async () => {
   const s = service();
   const admitted = Promise.withResolvers<void>();
-  const blocker = startCloneStream({ daemonUrl, authToken: "fixture", body: { text: "hold ".repeat(25) },
+  const blocker = startCloneStream({ daemonUrl: stub.url, authToken: "fixture", body: { text: "hold ".repeat(25) },
     onStart: admitted.resolve, onAudio() {} });
   try {
     await admitted.promise;
@@ -323,3 +331,26 @@ test("disconnecting an active audio response fences both attempts and lets the n
       .toEqual(s.calls.filter(c => c.method === "POST").slice(0, 2).map(c => c.id).sort());
   } finally { await s.stop(); }
 }, 8000);
+
+test.each([false, true])("a full prefetch buffer recovers when the daemon has already finished: %s", async remoteDone => {
+  const fast = await launchStub(0.05);
+  const s = service(true, "ok", "whole", fast.url);
+  try {
+    const text = "word ".repeat(60).trim() + ".";
+    await s.api("prefetch", "POST", "desktop", { text, format: "plain", playbackFormat });
+    const bytes = await s.blocked;
+    expect(bytes).toBeGreaterThanOrEqual(512 * 1024);
+    expect(bytes).toBeLessThan(512 * 1024 + 2 * 7680);
+    if (remoteDone) {
+      // A lower-priority request completes only after the single worker finishes the parked request.
+      await startCloneStream({ daemonUrl: fast.url, authToken: "fixture", body: { text: "Barrier." },
+        priority: "batch", onAudio() {} }).done;
+    }
+    const path = await s.create(text);
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 60 * 9600 });
+    expect(s.calls.map(c => c.method)).toEqual(remoteDone ? ["POST", "PATCH", "DELETE", "POST"] : ["POST", "PATCH"]);
+    expect(s.calls[1].id).toBe(s.calls[0].id);
+  } finally { await s.stop(); await fast.stop(); }
+}, 5000);

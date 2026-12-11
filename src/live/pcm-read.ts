@@ -59,9 +59,8 @@ function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
       if (!terminal) {
         try { await handle.promote(); return false; }
         catch (error) {
-          // The daemon can finish between start and PATCH. Validate that same response before reuse.
-          if (!(error instanceof CloneStreamError && error.status === 409)) throw error;
-          await done;
+          // A full staging buffer cannot reach its end until consumed. A remote 409 alone cannot certify a hit.
+          if (!(error instanceof CloneStreamError && error.status === 409 && terminal)) throw error;
         }
       }
       if (terminal?.status !== "ok" || !terminal.total_samples) throw new Error("Incomplete PCM prefetch");
