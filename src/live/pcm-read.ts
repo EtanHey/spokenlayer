@@ -1,4 +1,4 @@
-import { startCloneStream, type CloneAudio, type CloneEnd, type ClonePriority } from "../backends/clone-stream-client.js";
+import { CloneStreamError, startCloneStream, type CloneAudio, type CloneEnd, type ClonePriority } from "../backends/clone-stream-client.js";
 import type { planLiveSpeech } from "../plan/live.js";
 
 export const PCM_FORMAT = "pcm-ndjson-v1";
@@ -52,22 +52,62 @@ function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
     get terminal() { return terminal; },
     async promote() {
       await Promise.race([admitted.promise, done]);
-      if (terminal) return;
-      await handle.promote();
+      if (!terminal) {
+        try { await handle.promote(); return false; }
+        catch (error) {
+          // The daemon can finish between start and PATCH. Validate that same response before reuse.
+          if (!(error instanceof CloneStreamError && error.status === 409)) throw error;
+          await done;
+        }
+      }
+      if (terminal?.status !== "ok" || !terminal.total_samples) throw new Error("Incomplete PCM prefetch");
+      return true;
     },
   };
 }
 
 type Attempt = ReturnType<typeof startPiece>;
+export function createPcmPrefetch() {
+  let staged: { owner: string; attempt: Attempt; expiry: ReturnType<typeof setTimeout> } | undefined;
+  function take(owner?: string, text?: string) {
+    if (!staged) return;
+    const entry = staged;
+    staged = undefined;
+    clearTimeout(entry.expiry);
+    if (entry.owner === owner && entry.attempt.text === text) return entry.attempt;
+    void entry.attempt.cancel().catch(() => {});
+  }
+  return { take, get pending() { return !!staged; },
+    begin(source: PcmSource, owner: string, text: string) {
+      if (staged?.owner === owner && staged.attempt.text === text) return;
+      take();
+      const attempt = startPiece(source, text, "prefetch");
+      const discard = () => { if (staged?.attempt === attempt) take(); };
+      staged = { owner, attempt, expiry: setTimeout(discard, 30_000) };
+      void attempt.done.then(end => { if (end.status !== "ok" || !end.total_samples) discard(); }, discard);
+    },
+  };
+}
+
 export type PcmPieceResult =
   | { kind: "streamed"; value: { durationSeconds: number; synthesisMs: number; cached: boolean } }
   | { kind: "failed"; reason: "synthesis" };
 
 export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<boolean>,
-  settle: (index: number, result: PcmPieceResult) => void, finished: () => void) {
+  settle: (index: number, result: PcmPieceResult) => void, finished: () => void, prefetch?: Attempt) {
   const owned = new Set<Attempt>();
   let fenced = false;
   let claimed = false;
+  let cached = false;
+  if (prefetch) owned.add(prefetch);
+  const opening = prefetch?.promote().then(hit => {
+    cached = hit;
+    return prefetch;
+  }, async () => {
+    await prefetch.cancel().catch(() => {});
+    owned.delete(prefetch);
+    return undefined;
+  });
   let stopResponse: (() => void) | undefined;
   let deletion: Promise<void> | undefined;
   function fence() {
@@ -92,7 +132,7 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
     yield record("read-start", { version: 1, sample_rate: 24_000, channels: 1, format: "s16le" });
     if (!await slot || fenced) return;
     try {
-      let next: Attempt | undefined;
+      let next = await opening;
       for (const piece of pieces) {
         if (fenced) return;
         const index = piece.index;
@@ -114,7 +154,7 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
         if (end.status !== "ok" || !end.total_samples) throw new Error("Incomplete PCM piece");
         owned.delete(attempt);
         settle(index, { kind: "streamed", value: { durationSeconds: (cursor - begin) / 24_000,
-          synthesisMs: performance.now() - attempt.started, cached: false } });
+          synthesisMs: cached && index === 0 ? 0 : performance.now() - attempt.started, cached: cached && index === 0 } });
         yield record("piece-end", { index });
         if (piece.padAfterSeconds) yield record("pad", { index, seconds: piece.padAfterSeconds });
       }

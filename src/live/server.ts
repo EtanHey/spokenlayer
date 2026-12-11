@@ -1,6 +1,6 @@
 import { planLiveSpeech, type LivePlanOptions } from "../plan/live.js";
 import { LivePieceSkippedError, type createLiveSynthesizer } from "../pipelines/live-speech.js";
-import { createPcmRead, JOB_AUDIO_LIMIT, PCM_FORMAT, type PcmPieceResult, type PcmSource } from "./pcm-read.js";
+import { createPcmPrefetch, createPcmRead, JOB_AUDIO_LIMIT, PCM_FORMAT, type PcmPieceResult, type PcmSource } from "./pcm-read.js";
 import { version } from "../../package.json";
 
 type Audio = Awaited<ReturnType<ReturnType<typeof createLiveSynthesizer>>>;
@@ -60,6 +60,7 @@ export function createLiveServer(options: {
   const jobs = new Map<string, Job>();
   const waiting: Job[] = [];
   const tasks = new Set<Promise<void>>();
+  const pcmPrefetch = createPcmPrefetch();
   const prefetches = new Map<string, AbortController>();
   const abortPrefetches = () => {
     for (const controller of prefetches.values()) controller.abort();
@@ -196,7 +197,7 @@ export function createLiveServer(options: {
           const controller = new AbortController();
           warmController = controller;
           warming = (async () => {
-            if ((await options.health()).warm || controller.signal.aborted || Date.now() < warmRetryAfter || playing || prefetches.size) return;
+            if ((await options.health()).warm || controller.signal.aborted || Date.now() < warmRetryAfter || playing || prefetches.size || pcmPrefetch.pending) return;
             warmRetryAfter = Date.now() + 60_000;
             if (stopped || controller.signal.aborted) return;
             if (options.warmup) await options.warmup(controller.signal);
@@ -225,6 +226,14 @@ export function createLiveServer(options: {
         if (!plan.length) return json({ error: "No speakable text" }, 400);
         const pcm = "playbackFormat" in body && body.playbackFormat === PCM_FORMAT ? options.pcm : undefined;
         if (pathname === "/v1/prefetch") {
+          if (pcm) {
+            if (stopped || (playing && !playing.synthesized)) return json({ status: "skipped" }, 202);
+            warmController?.abort();
+            abortPrefetches();
+            pcmPrefetch.begin(pcm, client, plan[0].text);
+            return json({ status: "prefetching", playbackFormat: PCM_FORMAT }, 202);
+          }
+          pcmPrefetch.take();
           const { cached } = options;
           if (!cached || stopped || (playing && !playing.synthesized)) {
             return json({ status: "skipped" }, 202);
@@ -254,12 +263,13 @@ export function createLiveServer(options: {
           }
         }
         warmController?.abort();
+        const opening = pcmPrefetch.take(client, pcm ? plan[0].text : undefined);
         for (const previous of jobs.values()) if (previous.client === client) cancel(previous);
         prune();
         if (jobs.size >= 8) {
           const oldest = [...jobs].find(([, job]) => job.phase === "ended");
           if (oldest) jobs.delete(oldest[0]);
-          else return json({ error: "Speech queue is full" }, 429);
+          else { void opening?.cancel().catch(() => {}); return json({ error: "Speech queue is full" }, 429); }
         }
         const id = crypto.randomUUID();
         const job: Job = { pieces: plan.map(pendingPiece), controller: new AbortController(), client, name: clientName,
@@ -270,7 +280,7 @@ export function createLiveServer(options: {
           job.pcm = createPcmRead(pcm, plan, job.slot.promise, (index, result) => settle(job.pieces[index], result), () => {
             job.synthesized = true;
             idle(job);
-          });
+          }, opening);
         }
         jobs.set(id, job);
         waiting.push(job);
@@ -487,6 +497,7 @@ export function createLiveServer(options: {
     server,
     async stop() {
       stopped = true;
+      pcmPrefetch.take();
       warmController?.abort();
       abortPrefetches();
       clearInterval(timer);

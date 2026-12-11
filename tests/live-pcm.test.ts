@@ -32,18 +32,26 @@ afterAll(async () => {
 const playbackFormat = "pcm-ndjson-v1";
 function service(lookahead = true, scenario: StubScenario = "ok") {
   const calls: { id: string; method: string; text?: string; priority?: string }[] = [];
+  const completions: ReturnType<typeof startCloneStream>["done"][] = [];
+  const patched = Promise.withResolvers<{ state: string; priority: string }>();
   const live = createLiveServer({ port: 0, profile: "fixture", plan: { policy: "breathing" },
     synthesize: async () => { throw new Error("Unexpected legacy synthesis"); }, health: async () => ({ warm: true }),
-    pcm: { lookahead, start: (text, priority, onAudio, onStart) => startCloneStream({
+    pcm: { lookahead, start: (text, priority, onAudio, onStart) => {
+      const attempt = startCloneStream({
       daemonUrl, authToken: "fixture", body: { text }, priority, onAudio, onStart,
-      fetchImpl: (url, init) => {
+      fetchImpl: async (url, init) => {
         const body = init.method === "POST" ? JSON.parse(String(init.body)) : {};
         calls.push({ id: body.request_id ?? url.split("/").pop(), method: init.method!, text: body.text, priority: body.priority });
         const headers = new Headers(init.headers);
         headers.set("X-Stub-Scenario", scenario);
-        return fetch(url, { ...init, headers });
+        const res = await fetch(url, { ...init, headers });
+        if (init.method === "PATCH") patched.resolve(await res.clone().json() as { state: string; priority: string });
+        return res;
       },
-    }) },
+      });
+      completions.push(attempt.done);
+      return attempt;
+    } },
   });
   const api = (path: string, method = "GET", owner = "desktop", body?: object) =>
     fetch(`http://localhost:${live.server.port}/v1/${path}`, { method, signal: AbortSignal.timeout(15_000),
@@ -56,7 +64,7 @@ function service(lookahead = true, scenario: StubScenario = "ok") {
     expect(job.playbackFormat).toBe(playbackFormat);
     return "speak/" + job.id;
   };
-  return { ...live, calls, api, create };
+  return { ...live, calls, api, create, completions, patched: patched.promise };
 }
 
 async function* records(res: Response) {
@@ -165,5 +173,59 @@ test("a truncated upstream delivers one visible error and closes the audio respo
     expect(result.filter(r => r.type === "read-end")).toEqual([expect.objectContaining({ status: "error" })]);
     expect(result.at(-1).type).toBe("read-end");
     expect(result.some(r => r.type === "piece-end")).toBe(false);
+  } finally { await s.stop(); }
+});
+
+test("a queued prefetch is promoted in place and an obsolete prefetch is deleted", async () => {
+  const s = service();
+  const admitted = Promise.withResolvers<void>();
+  const blocker = startCloneStream({ daemonUrl, authToken: "fixture", body: { text: "hold ".repeat(25) },
+    onStart: admitted.resolve, onAudio() {} });
+  try {
+    await admitted.promise;
+    const prefetch = (text: string) => s.api("prefetch", "POST", "desktop", { text, format: "plain", playbackFormat });
+    expect((await prefetch("Obsolete.")).status).toBe(202);
+    expect((await prefetch("Selected.")).status).toBe(202);
+    const path = await s.create("Selected.");
+    expect(await s.patched).toMatchObject({ state: "queued", priority: "interactive" });
+    const [old, selected] = s.calls.filter(c => c.method === "POST");
+    expect(selected.priority).toBe("prefetch");
+    expect(s.calls.filter(c => c.method === "DELETE").map(c => c.id)).toEqual([old.id]);
+    expect(s.calls.filter(c => c.method === "PATCH").map(c => c.id)).toEqual([selected.id]);
+    await blocker.cancel();
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    expect(result.at(-1)).toMatchObject({ status: "ok", sample_offset: 9600 });
+    expect(s.calls.filter(c => c.method === "POST")).toHaveLength(2);
+  } finally { await blocker.cancel(); await blocker.done; await s.stop(); }
+});
+
+test("only a validated complete staged piece becomes a cache hit", async () => {
+  const s = service();
+  try {
+    const text = "Cached.";
+    await s.api("prefetch", "POST", "desktop", { text, format: "plain", playbackFormat });
+    expect((await s.completions[0]).status).toBe("ok");
+    const path = await s.create(text);
+    const status = await s.api(path + "/events");
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    expect(result.at(-1)).toMatchObject({ status: "ok", sample_offset: 9600 });
+    expect(await status.text()).toContain('"cached":true');
+    expect(s.calls.map(c => c.method)).toEqual(["POST"]);
+  } finally { await s.stop(); }
+});
+
+test("a broken prefetch is discarded before selection", async () => {
+  const s = service(true, "engine-gone");
+  try {
+    const text = "Broken piece.";
+    await s.api("prefetch", "POST", "desktop", { text, format: "plain", playbackFormat });
+    await expect(s.completions[0]).rejects.toThrow();
+    const path = await s.create(text);
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    expect(result.at(-1)).toMatchObject({ status: "error" });
+    expect(s.calls.filter(c => c.method === "POST").map(c => c.priority)).toEqual(["prefetch", "interactive"]);
   } finally { await s.stop(); }
 });
