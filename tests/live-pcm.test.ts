@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { connect } from "node:net";
+import { once } from "node:events";
 import { createLiveServer } from "../src/live/server";
 import { startCloneStream } from "../src/backends/clone-stream-client";
 import type { StubScenario } from "./fixtures/voicelayer-stream/scripts/clone-stream-stub";
@@ -310,20 +312,20 @@ test("stopping a paused HTTP reader releases the waiting read", async () => {
 
 test("a lost audio response fences attempts and releases the next owner after disconnect grace", async () => {
   const s = service();
+  const socket = connect(s.server.port!, "localhost");
   try {
     const first = await s.create("Opening words. Next piece.");
-    const stream = await s.api(first + "/stream");
-    const reader = stream.body!.getReader();
-    const decoder = new TextDecoder();
+    const port = s.server.port;
+    socket.write(`GET /v1/${first}/stream HTTP/1.1\r\nHost: localhost:${port}\r\nX-SpokenLayer-Client: desktop\r\n\r\n`);
     let prefix = "";
     while (!prefix.includes('"type":"audio"')) {
-      const chunk = await reader.read();
-      if (chunk.done) throw new Error("Missing PCM before disconnect");
-      prefix += decoder.decode(chunk.value);
+      const [chunk] = await once(socket, "data", { signal: AbortSignal.timeout(3000) });
+      prefix += chunk.toString();
     }
     const second = await s.create("Second.", "other");
     const queued = await s.api(second + "/stream", "GET", "other");
-    await reader.cancel();
+    // Bun versions differ on whether cancelling fetch.body closes its TCP connection.
+    socket.destroy();
     await Promise.allSettled(s.completions.slice(0, 2));
     expect((await s.api(second + "/play-end", "POST", "other")).status).toBe(409);
     const result = [];
@@ -331,7 +333,7 @@ test("a lost audio response fences attempts and releases the next owner after di
     expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok" });
     expect(s.calls.filter(c => c.method === "DELETE").map(c => c.id).sort())
       .toEqual(s.calls.filter(c => c.method === "POST").slice(0, 2).map(c => c.id).sort());
-  } finally { await s.stop(); }
+  } finally { socket.destroy(); await s.stop(); }
 }, 8000);
 
 test.each([false, true])("a full prefetch buffer recovers when the daemon has already finished: %s", async remoteDone => {
