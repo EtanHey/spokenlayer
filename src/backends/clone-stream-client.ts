@@ -165,7 +165,8 @@ export function startCloneStream(options: StreamOptions) {
       }
     } else if (frame.type === "end") {
       end = terminal(frame, nextOffset);
-      audioDeadline = Infinity;
+      disarm?.();
+      return;
     } else {
       throw new CloneStreamError("protocol", "Unexpected frame type");
     }
@@ -196,6 +197,11 @@ export function startCloneStream(options: StreamOptions) {
           const lines = (pending + decoder.decode(chunk.value, { stream: true })).split("\n");
           pending = lines.pop()!;
           for (const line of lines) accept(line);
+          // The daemon may hold the connection open after `end`; the request is complete.
+          if (end) {
+            await reader.cancel().catch(() => {});
+            return end;
+          }
         }
       } finally {
         // A malformed frame still needs a DELETE before the POST is disconnected.

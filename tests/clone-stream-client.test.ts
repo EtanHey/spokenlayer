@@ -219,7 +219,7 @@ test("queued heartbeats allow a long wait before loading and generating", async 
   await s.send({ type: "state", request_id: s.requestId, state: "generating" });
   s.advance(2000);
   await s.send(audio);
-  await s.send(end(2));
+  await s.write(frame(end(2)));
   await s.close();
   expect((await s.done).status).toBe("ok");
   expect([...s.received[0].pcm]).toEqual([-32768, 32767]);
@@ -268,7 +268,7 @@ test("split NDJSON lines decode incrementally, including before EOF", async () =
   } });
   await s.write(frame(start(s.requestId)) + frame(audio));
   await s.heard;
-  await s.send(end(2));
+  await s.write(frame(end(2)));
   expect(s.received[0].pcm).toEqual(new Int16Array([-32768, 32767]));
   await s.close();
   expect((await s.done).status).toBe("ok");
@@ -292,4 +292,30 @@ test.each([
   expect(failure).toMatchObject({ kind: "protocol" });
   expect(s.deleteAfterDisconnect).toEqual([false]);
   expect(s.deletes).toEqual(["/synthesize/" + s.requestId]);
+});
+
+test("end completes the request even when the daemon holds the connection open", async () => {
+  let deletes = 0;
+  const pcm = Buffer.alloc(480).toString("base64");
+  const server = Bun.serve({ port: 0, async fetch(req) {
+    if (req.method === "DELETE") { deletes++; return new Response(null, { status: 200 }); }
+    const { request_id } = await req.json() as { request_id: string };
+    const frames = [
+      { type: "start", request_id, sample_rate: 24_000, channels: 1, format: "s16le", queue_position: 0, state: "generating" },
+      { type: "audio", seq: 0, sample_offset: 0, samples: 240, pcm },
+      { type: "end", status: "ok", total_samples: 240, duration_ms: 10 },
+    ];
+    const encoded = new TextEncoder().encode(frames.map(frame => JSON.stringify(frame) + "\n").join(""));
+    return new Response(new ReadableStream({ start: controller => controller.enqueue(encoded) }),
+      { headers: { "content-type": "application/x-ndjson" } });
+  } });
+  try {
+    const started = performance.now();
+    const end = await startCloneStream({ daemonUrl: `http://localhost:${server.port}`, authToken, body, onAudio() {} }).done;
+    expect(end.status).toBe("ok");
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(deletes).toBe(0);
+  } finally {
+    server.stop(true);
+  }
 });
