@@ -64,7 +64,7 @@ export type PcmPieceResult =
   | { kind: "failed"; reason: "synthesis" };
 
 export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<boolean>,
-  settle: (index: number, result: PcmPieceResult) => void, finished: (ok: boolean) => void) {
+  settle: (index: number, result: PcmPieceResult) => void, finished: () => void) {
   const owned = new Set<Attempt>();
   let fenced = false;
   let claimed = false;
@@ -119,7 +119,7 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
         if (piece.padAfterSeconds) yield record("pad", { index, seconds: piece.padAfterSeconds });
       }
       yield record("read-end", { status: "ok" });
-      finished(true);
+      finished();
     } catch {
       if (fenced) return;
       for (const piece of pieces) settle(piece.index, { kind: "failed", reason: "synthesis" });
@@ -127,7 +127,7 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
       owned.clear();
       if (fenced) return;
       yield record("read-end", { status: "error", reason: "synthesis" });
-      finished(false);
+      finished();
     }
   }
   return { fence,

@@ -267,10 +267,9 @@ export function createLiveServer(options: {
           playbackLease: !!pcm, touched: Date.now(), bytes: 0, clients: 0 };
         const signal = job.controller.signal;
         if (pcm) {
-          job.pcm = createPcmRead(pcm, plan, job.slot.promise, (index, result) => settle(job.pieces[index], result), ok => {
+          job.pcm = createPcmRead(pcm, plan, job.slot.promise, (index, result) => settle(job.pieces[index], result), () => {
             job.synthesized = true;
-            if (ok) idle(job);
-            else finishPlayback(job);
+            idle(job);
           });
         }
         jobs.set(id, job);
@@ -348,7 +347,7 @@ export function createLiveServer(options: {
       if (job.client !== client) return json({ error: "Forbidden" }, 403);
       job.touched = Date.now();
       if (match[3] === "stream") {
-        if (!job.pcm) return json({ error: "Stream not negotiated" }, 404);
+        if (!job.pcm) return json({ error: "Not found" }, 404);
         if (request.method === "DELETE") {
           cancel(job);
           try { await job.pcm.fence(); return respond(null, 204); }
@@ -366,7 +365,8 @@ export function createLiveServer(options: {
         return respond(stream, 200, { "Content-Type": "application/x-ndjson", "X-Accel-Buffering": "no" });
       }
       if (request.method === "DELETE" && match[2] === undefined && match[3] === undefined) {
-        for (const own of jobs.values()) if (own.client === client) cancel(own);
+        if (job.pcm) cancel(job);
+        else for (const own of jobs.values()) if (own.client === client && !own.pcm) cancel(own);
         return respond(null, 204);
       }
       if (request.method === "POST" && match[3] === "play-end") {
@@ -382,7 +382,7 @@ export function createLiveServer(options: {
         if (keepOpen) job.playbackLease = true;
         const firstIndex = Number.isSafeInteger(after) && after >= 0 ? Math.min(after, job.pieces.length) : 0;
         server.timeout(request, 0);
-        const release = subscribe(job, request.signal);
+        const release = job.pcm && !keepOpen ? () => {} : subscribe(job, request.signal);
         let closed = false;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
         let queueListener: (() => void) | undefined;

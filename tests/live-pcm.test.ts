@@ -106,3 +106,64 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
     expect((await s.api(path + "/play-end", "POST")).status).toBe(204);
   } finally { await s.stop(); }
 }, 15_000);
+
+test("job DELETE fences running and queued UUIDs, including during replacement", async () => {
+  const s = service();
+  try {
+    const old = await s.create("First piece. Another piece. Third piece.");
+    const lines = records(await s.api(old + "/stream"));
+    while ((await lines.next()).value.type !== "audio") {}
+    const posts = s.calls.filter(c => c.method === "POST");
+    expect(posts).toHaveLength(2);
+    expect((await s.api(old + "/stream", "DELETE", "stranger")).status).toBe(403);
+    expect((await s.api(old + "/stream", "DELETE")).status).toBe(204);
+    for await (const r of lines) expect(r.type).not.toBe("audio");
+    expect(s.calls.filter(c => c.method === "DELETE").map(c => c.id).sort()).toEqual(posts.map(c => c.id).sort());
+
+    const next = await s.create("Fresh.");
+    const nextLines = records(await s.api(next + "/stream"));
+    expect((await nextLines.next()).value.type).toBe("read-start");
+    expect((await s.api(old + "/stream", "DELETE")).status).toBe(204);
+    expect((await s.api(old + "/play-end", "POST")).status).toBe(204);
+    const result = [];
+    for await (const r of nextLines) result.push(r);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok" });
+    expect(result.some(r => r.type === "audio")).toBe(true);
+  } finally { await s.stop(); }
+});
+
+test("a playback SSE lease holds FIFO across synthesis EOF until the owner acknowledges drain", async () => {
+  const s = service();
+  try {
+    const first = await s.create("First.");
+    const lease = await s.api(first + "/events?playback=1");
+    const stream = await s.api(first + "/stream");
+    expect((await s.api(first + "/stream")).status).toBe(409);
+    const queued = await s.create("Second.", "other");
+    const queuedStream = await s.api(queued + "/stream", "GET", "other");
+    const skipped = await s.create("Never.", "third");
+    expect((await s.api(skipped + "/stream", "DELETE", "third")).status).toBe(204);
+    await stream.text();
+    expect((await s.api(queued + "/play-end", "POST", "other")).status).toBe(409);
+    expect(s.calls.filter(c => c.method === "POST").map(c => c.text)).toEqual(["First."]);
+    expect((await s.api(first + "/play-end", "POST", "other")).status).toBe(403);
+    expect((await s.api(first + "/play-end", "POST")).status).toBe(204);
+    expect(await lease.text()).toContain("event: piece-ready");
+    const result = [];
+    for await (const r of records(queuedStream)) result.push(r);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok" });
+    expect(s.calls.filter(c => c.method === "POST").map(c => c.text)).toEqual(["First.", "Second."]);
+  } finally { await s.stop(); }
+});
+
+test("a truncated upstream delivers one visible error and closes the audio response", async () => {
+  const s = service(true, "engine-gone");
+  try {
+    const path = await s.create("Some speech.");
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    expect(result.filter(r => r.type === "read-end")).toEqual([expect.objectContaining({ status: "error" })]);
+    expect(result.at(-1).type).toBe("read-end");
+    expect(result.some(r => r.type === "piece-end")).toBe(false);
+  } finally { await s.stop(); }
+});
