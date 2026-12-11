@@ -72,7 +72,8 @@ interface StreamOptions {
   authToken: string;
   body: object;
   priority?: ClonePriority;
-  onAudio: (frame: CloneAudio) => void;
+  onStart?: () => void;
+  onAudio: (frame: CloneAudio) => void | Promise<void>;
   signal?: AbortSignal;
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   clock?: Clock;
@@ -129,10 +130,11 @@ export function startCloneStream(options: StreamOptions) {
     if (value === "loading") audioDeadline = now + 10_000;
     if (value === "generating") audioDeadline = Math.min(audioDeadline, now + 3000);
   }
-  function accept(line: string) {
+  async function accept(line: string) {
     controller.signal.throwIfAborted();
     const now = clock.now();
     if (now > Math.min(frameDeadline, audioDeadline)) throw timeout();
+    requireFrame(line.length <= 128 * 1024, "Oversized NDJSON frame");
     let frame: unknown;
     try { frame = JSON.parse(line); }
     catch { throw new CloneStreamError("protocol", "Invalid NDJSON"); }
@@ -146,6 +148,7 @@ export function startCloneStream(options: StreamOptions) {
         && integer(frame.queue_position), "Invalid start frame");
       // The original v1 stub only signals its initial state via queue_position.
       setState(frame.state === undefined ? (frame.queue_position ? "queued" : "generating") : frame.state, now);
+      options.onStart?.();
     } else if (frame.type === "state") {
       requireFrame(nextSeq === 0 && (frame.queue_position === undefined || integer(frame.queue_position)), "Invalid state frame");
       setState(frame.state, now);
@@ -161,7 +164,16 @@ export function startCloneStream(options: StreamOptions) {
       if (!muted) {
         const pcm = new Int16Array(frame.samples);
         for (let i = 0; i < pcm.length; i++) pcm[i] = bytes.readInt16LE(i * 2);
-        options.onAudio({ seq: frame.seq, sampleOffset, pcm });
+        const drain = options.onAudio({ seq: frame.seq, sampleOffset, pcm });
+        if (drain) {
+          // Local backpressure has its own stall ceiling. Resume the wire clock when reading again.
+          disarm?.();
+          await drain;
+          controller.signal.throwIfAborted();
+          frameDeadline = clock.now() + 5000;
+          arm();
+          return;
+        }
       }
     } else if (frame.type === "end") {
       end = terminal(frame, nextOffset);
@@ -196,7 +208,8 @@ export function startCloneStream(options: StreamOptions) {
           if (chunk.done) break;
           const lines = (pending + decoder.decode(chunk.value, { stream: true })).split("\n");
           pending = lines.pop()!;
-          for (const line of lines) accept(line);
+          requireFrame(pending.length <= 128 * 1024, "Oversized NDJSON frame");
+          for (const line of lines) await accept(line);
           // The daemon may hold the connection open after `end`; the request is complete.
           if (end) {
             await reader.cancel().catch(() => {});
@@ -208,7 +221,7 @@ export function startCloneStream(options: StreamOptions) {
         reader.releaseLock();
       }
       pending += decoder.decode();
-      if (pending) accept(pending);
+      if (pending) await accept(pending);
       controller.signal.throwIfAborted();
       requireFrame(end, "Stream closed without end");
       return end;

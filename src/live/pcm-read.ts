@@ -1,0 +1,158 @@
+import { startCloneStream, type CloneAudio, type CloneEnd, type ClonePriority } from "../backends/clone-stream-client.js";
+import type { planLiveSpeech } from "../plan/live.js";
+
+export const PCM_FORMAT = "pcm-ndjson-v1";
+export const JOB_AUDIO_LIMIT = 32 * 1024 * 1024;
+type Piece = ReturnType<typeof planLiveSpeech>[number];
+export interface PcmSource {
+  start(text: string, priority: ClonePriority, onAudio: (audio: CloneAudio) => void | Promise<void>,
+    onStart: () => void): ReturnType<typeof startCloneStream>;
+  lookahead?: boolean;
+}
+export function clonePcmSource(config: { daemonUrl: string; authToken: string; referenceClip: string; referenceText: string; model?: string }): PcmSource {
+  return { start: (text, priority, onAudio, onStart) => startCloneStream({
+    daemonUrl: config.daemonUrl, authToken: config.authToken, priority, onAudio, onStart,
+    body: { text, reference_wav: config.referenceClip, reference_text: config.referenceText, model: config.model },
+  }) };
+}
+
+// A parked first piece may complete within this buffer. Longer pieces pause upstream reads.
+function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
+  let output!: ReadableStreamDefaultController<Int16Array>;
+  let space: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const unblock = () => { clearTimeout(timer); space?.resolve(); space = undefined; };
+  const frames = new ReadableStream<Int16Array>({
+    start(controller) { output = controller; },
+    pull: unblock,
+  }, { highWaterMark: 512 * 1024, size: frame => frame!.byteLength });
+  const admitted = Promise.withResolvers<void>();
+  const started = performance.now();
+  const handle = source.start(text, priority, ({ pcm }) => {
+    output.enqueue(pcm);
+    if ((output.desiredSize ?? 0) > 0) return;
+    space = Promise.withResolvers<void>();
+    timer = setTimeout(() => space?.reject(new Error("PCM consumer stalled")), 30_000);
+    return space.promise;
+  }, admitted.resolve);
+  let terminal: CloneEnd | undefined;
+  const done = handle.done.then(end => {
+    terminal = end;
+    output.close();
+    return end;
+  }, error => { output.error(error); throw error; }).finally(unblock);
+  // Both lookahead and a prefetch can finish before their consumer opens the stream.
+  void done.catch(() => {});
+  return { text, frames, done, started,
+    cancel() {
+      output.error(new Error("PCM attempt cancelled"));
+      unblock();
+      return handle.cancel();
+    },
+    get terminal() { return terminal; },
+    async promote() {
+      await Promise.race([admitted.promise, done]);
+      if (terminal) return;
+      await handle.promote();
+    },
+  };
+}
+
+type Attempt = ReturnType<typeof startPiece>;
+export type PcmPieceResult =
+  | { kind: "streamed"; value: { durationSeconds: number; synthesisMs: number; cached: boolean } }
+  | { kind: "failed"; reason: "synthesis" };
+
+export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<boolean>,
+  settle: (index: number, result: PcmPieceResult) => void, finished: (ok: boolean) => void) {
+  const owned = new Set<Attempt>();
+  let fenced = false;
+  let claimed = false;
+  let stopResponse: (() => void) | undefined;
+  let deletion: Promise<void> | undefined;
+  function fence() {
+    if (deletion) return deletion;
+    fenced = true;
+    stopResponse?.();
+    const deletes = [...owned].map(attempt => attempt.cancel());
+    owned.clear();
+    deletion = Promise.all(deletes).then(() => {});
+    void deletion.catch(() => {});
+    return deletion;
+  }
+  function start(index: number) {
+    const attempt = startPiece(source, pieces[index].text, "interactive");
+    owned.add(attempt);
+    return attempt;
+  }
+  async function* records() {
+    let seq = 0, cursor = 0;
+    const record = (type: string, data: object = {}) =>
+      JSON.stringify({ type, seq: seq++, sample_offset: cursor, ...data }) + "\n";
+    yield record("read-start", { version: 1, sample_rate: 24_000, channels: 1, format: "s16le" });
+    if (!await slot || fenced) return;
+    try {
+      let next: Attempt | undefined;
+      for (const piece of pieces) {
+        if (fenced) return;
+        const index = piece.index;
+        const attempt: Attempt = next ?? start(index);
+        next = undefined;
+        const begin = cursor;
+        yield record("piece-start", { index });
+        for await (const pcm of attempt.frames) {
+          if (fenced) return;
+          if (!next && source.lookahead !== false && index + 1 < pieces.length) next = start(index + 1);
+          if ((cursor + pcm.length) * 2 > JOB_AUDIO_LIMIT) throw new Error("Speech audio limit");
+          const bytes = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+          const line = record("audio", { index, samples: pcm.length, pcm: bytes.toString("base64") });
+          cursor += pcm.length;
+          yield line;
+        }
+        const end = await attempt.done;
+        if (fenced) return;
+        if (end.status !== "ok" || !end.total_samples) throw new Error("Incomplete PCM piece");
+        owned.delete(attempt);
+        settle(index, { kind: "streamed", value: { durationSeconds: (cursor - begin) / 24_000,
+          synthesisMs: performance.now() - attempt.started, cached: false } });
+        yield record("piece-end", { index });
+        if (piece.padAfterSeconds) yield record("pad", { index, seconds: piece.padAfterSeconds });
+      }
+      yield record("read-end", { status: "ok" });
+      finished(true);
+    } catch {
+      if (fenced) return;
+      for (const piece of pieces) settle(piece.index, { kind: "failed", reason: "synthesis" });
+      await Promise.allSettled([...owned].map(attempt => attempt.cancel()));
+      owned.clear();
+      if (fenced) return;
+      yield record("read-end", { status: "error", reason: "synthesis" });
+      finished(false);
+    }
+  }
+  return { fence,
+    open(release: () => void, abandoned: () => void) {
+      if (claimed || fenced) return;
+      claimed = true;
+      const iterator = records();
+      const encoder = new TextEncoder();
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          stopResponse = () => {
+            stopResponse = undefined;
+            controller.close();
+            void iterator.return(undefined);
+            release();
+          };
+        },
+        async pull(controller) {
+          const item = await iterator.next();
+          if (fenced) return;
+          if (item.done) { stopResponse?.(); return; }
+          controller.enqueue(encoder.encode(item.value));
+        },
+        cancel() { stopResponse = undefined; release(); abandoned(); },
+      }, { highWaterMark: 0 });
+    },
+  };
+}

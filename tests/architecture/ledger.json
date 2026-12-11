@@ -11,6 +11,7 @@
   "files": {
     "src/plan/live.ts": {"layer": 1, "area": "plan", "owner": "LIVE-SPEECH"},
     "src/live/config.ts": {"layer": 4, "area": "service", "owner": "LIVE-SPEECH"},
+    "src/live/pcm-read.ts": {"layer": 4, "area": "service", "owner": "LIVE-SPEECH"},
     "src/live/server.ts": {"layer": 4, "area": "service", "owner": "LIVE-SPEECH"},
     "src/pipelines/live-speech.ts": {"layer": 3, "area": "pipelines", "owner": "LIVE-SPEECH"},
     "scripts/live-bench.ts": {"layer": 5, "area": "dev", "owner": "LIVE-SPEECH"},

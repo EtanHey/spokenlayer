@@ -286,6 +286,7 @@ export async function main() {
     case "live": {
       const { resolveLiveConfig } = await import("./live/config.js");
       const { createLiveSynthesizer } = await import("./pipelines/live-speech.js");
+      const { clonePcmSource } = await import("./live/pcm-read.js");
       const { createLiveServer } = await import("./live/server.js");
       const port = Number(flagValue(args, "--port") ?? 8890);
       const firstWords = Number(flagValue(args, "--first-words") ?? 8);
@@ -312,7 +313,7 @@ export async function main() {
         : arg.startsWith("--allow-origin=") ? [arg.slice("--allow-origin=".length)] : []);
       const origins = originFlags.length ? originFlags : readEnv("LIVE_ORIGINS")?.split(",").map(origin => origin.trim());
       const live = createLiveServer({ port, profile: config.profile, origins, plan: { ...config.params, policy, firstWords, maxWords, minWords, laterSeconds, noSplitUnderSeconds },
-        synthesize: synthesis.render, cached: cache ? synthesis.cached : undefined,
+        pcm: clonePcmSource(config), synthesize: synthesis.render, cached: cache ? synthesis.cached : undefined,
         warmup: synthesis.warmup, health: synthesis.health });
       process.stdout.write(JSON.stringify({ url: `http://127.0.0.1:${live.server.port}`, profile: config.profile, policy, firstWords, maxWords, minWords, laterSeconds, noSplitUnderSeconds, audioFormat }) + "\n");
       const stopped = Promise.withResolvers<void>();

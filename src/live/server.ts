@@ -1,9 +1,10 @@
 import { planLiveSpeech, type LivePlanOptions } from "../plan/live.js";
 import { LivePieceSkippedError, type createLiveSynthesizer } from "../pipelines/live-speech.js";
+import { createPcmRead, JOB_AUDIO_LIMIT, PCM_FORMAT, type PcmPieceResult, type PcmSource } from "./pcm-read.js";
 import { version } from "../../package.json";
 
 type Audio = Awaited<ReturnType<ReturnType<typeof createLiveSynthesizer>>>;
-type PieceResult = { kind: "ready"; value: Audio } | { kind: "cancelled" } |
+type PieceResult = PcmPieceResult | { kind: "ready"; value: Audio } | { kind: "cancelled" } |
   { kind: "skipped"; reason: LivePieceSkippedError["reason"]; attempts: number } |
   { kind: "failed"; reason: "synthesis" };
 type PlannedPiece = ReturnType<typeof planLiveSpeech>[number];
@@ -23,6 +24,7 @@ type Job = {
   listeners: Set<() => void>;
   delivered: Map<number, { at: number; duration: number }>;
   synthesized: boolean;
+  pcm?: ReturnType<typeof createPcmRead>;
   playbackLease: boolean;
   ceiling?: ReturnType<typeof setTimeout>;
   touched: number;
@@ -41,6 +43,7 @@ export function createLiveServer(options: {
   origins?: readonly string[];
   plan?: LivePlanOptions;
   synthesize: (text: string, signal?: AbortSignal) => Promise<Audio>;
+  pcm?: PcmSource;
   cached?: (text: string, signal?: AbortSignal) => Promise<Audio | undefined>;
   warmup?: (signal?: AbortSignal) => Promise<void>;
   abandonGraceMs?: number;
@@ -102,9 +105,10 @@ export function createLiveServer(options: {
     return end;
   };
   const settle = (piece: ReturnType<typeof pendingPiece>, result: PieceResult) => {
-    if (!piece.settled) { piece.settled = true; piece.failure = result.kind !== "ready"; piece.result.resolve(result); }
+    if (!piece.settled) { piece.settled = true; piece.failure = result.kind !== "ready" && result.kind !== "streamed"; piece.result.resolve(result); }
   };
   const cancel = (job: Job) => {
+    void job.pcm?.fence();
     job.controller.abort();
     clearTimeout(job.abandoned);
     job.bytes = 0;
@@ -219,6 +223,7 @@ export function createLiveServer(options: {
         try { plan = planLiveSpeech(body.text, body.format, options.plan); }
         catch { return json({ error: "Invalid speech text" }, 400); }
         if (!plan.length) return json({ error: "No speakable text" }, 400);
+        const pcm = "playbackFormat" in body && body.playbackFormat === PCM_FORMAT ? options.pcm : undefined;
         if (pathname === "/v1/prefetch") {
           const { cached } = options;
           if (!cached || stopped || (playing && !playing.synthesized)) {
@@ -259,12 +264,20 @@ export function createLiveServer(options: {
         const id = crypto.randomUUID();
         const job: Job = { pieces: plan.map(pendingPiece), controller: new AbortController(), client, name: clientName,
           slot: Promise.withResolvers<boolean>(), phase: "queued", listeners: new Set(), delivered: new Map(), synthesized: false,
-          playbackLease: false, touched: Date.now(), bytes: 0, clients: 0 };
+          playbackLease: !!pcm, touched: Date.now(), bytes: 0, clients: 0 };
         const signal = job.controller.signal;
+        if (pcm) {
+          job.pcm = createPcmRead(pcm, plan, job.slot.promise, (index, result) => settle(job.pieces[index], result), ok => {
+            job.synthesized = true;
+            if (ok) idle(job);
+            else finishPlayback(job);
+          });
+        }
         jobs.set(id, job);
         waiting.push(job);
         advance();
         idle(job);
+        if (pcm) return json({ id, pieces: plan, playbackFormat: PCM_FORMAT }, 202);
         const work = (async () => {
           if (!await job.slot.promise || signal.aborted) return;
           const synthesisController = new AbortController();
@@ -294,7 +307,7 @@ export function createLiveServer(options: {
               if (signal.aborted || stopped) break;
               if (result.kind === "ready") {
                 job.bytes += result.value.audio.length;
-                if (job.bytes > 32 * 1024 * 1024) { synthesisController.abort(); throw new Error("Speech audio limit"); }
+                if (job.bytes > JOB_AUDIO_LIMIT) { synthesisController.abort(); throw new Error("Speech audio limit"); }
               } else if (result.kind === "failed") {
                 synthesisController.abort();
                 console.error("live-speech: synthesis-failed");
@@ -328,12 +341,30 @@ export function createLiveServer(options: {
         void work.finally(() => tasks.delete(work));
         return json({ id, pieces: plan }, 202);
       }
-      const match = /^\/v1\/speak\/([a-f0-9-]{36})(?:\/piece\/(0|[1-9]\d*)|\/(events|play-end))?$/.exec(pathname);
+      const match = /^\/v1\/speak\/([a-f0-9-]{36})(?:\/piece\/(0|[1-9]\d*)|\/(events|play-end|stream))?$/.exec(pathname);
       if (!match) return json({ error: "Not found" }, 404);
       const job = jobs.get(match[1]);
       if (!job) return json({ error: "Not found or expired" }, 404);
       if (job.client !== client) return json({ error: "Forbidden" }, 403);
       job.touched = Date.now();
+      if (match[3] === "stream") {
+        if (!job.pcm) return json({ error: "Stream not negotiated" }, 404);
+        if (request.method === "DELETE") {
+          cancel(job);
+          try { await job.pcm.fence(); return respond(null, 204); }
+          catch { return json({ error: "Upstream cancellation failed" }, 502); }
+        }
+        if (request.method !== "GET") return json({ error: "Not found" }, 404);
+        if (job.phase === "ended") return json({ error: "Playback ended" }, 410);
+        const release = subscribe(job, request.signal);
+        const abandon = () => cancel(job);
+        const stream = job.pcm.open(() => { request.signal.removeEventListener("abort", abandon); release(); }, abandon);
+        if (!stream) { release(); return json({ error: "Stream already opened" }, 409); }
+        request.signal.addEventListener("abort", abandon, { once: true });
+        if (request.signal.aborted) abandon();
+        server.timeout(request, 0);
+        return respond(stream, 200, { "Content-Type": "application/x-ndjson", "X-Accel-Buffering": "no" });
+      }
       if (request.method === "DELETE" && match[2] === undefined && match[3] === undefined) {
         for (const own of jobs.values()) if (own.client === client) cancel(own);
         return respond(null, 204);
@@ -428,6 +459,7 @@ export function createLiveServer(options: {
       }
       if (request.method !== "GET" || match[2] === undefined) return json({ error: "Not found" }, 404);
       if (job.controller.signal.aborted) return json({ error: "Cancelled" }, 410);
+      if (job.pcm) return json({ error: "Use the negotiated stream" }, 404);
       const piece = job.pieces[Number(match[2])];
       if (!piece) return json({ error: "Piece not found" }, 404);
       server.timeout(request, 0);
@@ -436,7 +468,7 @@ export function createLiveServer(options: {
       if (job.controller.signal.aborted || result.kind === "cancelled") return json({ error: "Cancelled" }, 410);
       if (result.kind === "failed" || result.kind === "skipped") return json({ error: "Synthesis failed", index: piece.plan.index,
         skip: result.kind === "skipped", reason: result.reason }, result.kind === "skipped" ? 422 : 502);
-      if (job.phase === "ended") return json({ error: "Playback ended" }, 410);
+      if (result.kind === "streamed" || job.phase === "ended") return json({ error: "Playback ended" }, 410);
       if (!job.delivered.has(piece.plan.index)) {
         job.delivered.set(piece.plan.index, { at: Date.now(), duration: result.value.durationSeconds });
         idle(job);
