@@ -30,7 +30,7 @@ afterAll(async () => {
 });
 
 const playbackFormat = "pcm-ndjson-v1";
-function service(lookahead = true, scenario: StubScenario = "ok") {
+function service(lookahead = true, scenario: StubScenario | ((text: string) => StubScenario) = "ok") {
   const calls: { id: string; method: string; text?: string; priority?: string }[] = [];
   const completions: ReturnType<typeof startCloneStream>["done"][] = [];
   const patched = Promise.withResolvers<{ state: string; priority: string }>();
@@ -43,7 +43,7 @@ function service(lookahead = true, scenario: StubScenario = "ok") {
         const body = init.method === "POST" ? JSON.parse(String(init.body)) : {};
         calls.push({ id: body.request_id ?? url.split("/").pop(), method: init.method!, text: body.text, priority: body.priority });
         const headers = new Headers(init.headers);
-        headers.set("X-Stub-Scenario", scenario);
+        headers.set("X-Stub-Scenario", typeof scenario === "string" ? scenario : scenario(text));
         const res = await fetch(url, { ...init, headers });
         if (init.method === "PATCH") patched.resolve(await res.clone().json() as { state: string; priority: string });
         return res;
@@ -83,7 +83,9 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
   const s = service(lookahead);
   try {
     const path = await s.create("Hello there. Second piece. Third piece.");
-    let seq = 0, cursor = 0, lastEnd = 0, lastIndex = -1;
+    let seq = 0, cursor = 0, lastEnd = 0, lastIndex = -1, withPads = 0;
+    const afterPads = [], remaining = [], pieceGaps = [];
+    let pieceFirst = 0, pieceOffset = 0;
     const gaps = [], starts = [], ends = [], pads = [];
     let terminal = 0;
     for await (const r of records(await s.api(path + "/stream"))) {
@@ -93,11 +95,19 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
       if (!r.seq) expect(r).toMatchObject({ type: "read-start", version: 1, sample_rate: 24000, channels: 1, format: "s16le" });
       if (r.type === "piece-start") starts.push(r.index);
       if (r.type === "piece-end") ends.push(r.index);
-      if (r.type === "pad") pads.push(r.index);
+      if (r.type === "pad") { pads.push(r.index); withPads += r.seconds * 1000; }
       if (r.type === "audio") {
         expect(Buffer.from(r.pcm, "base64").byteLength).toBe(2 * r.samples);
         expect(r.samples).toBeGreaterThan(0);
-        if (lastIndex >= 0 && r.index !== lastIndex) gaps.push(Math.max(0, at - lastEnd));
+        if (lastIndex === -1) expect(s.calls.filter(c => c.method === "POST")).toHaveLength(lookahead ? 2 : 1);
+        if (lastIndex >= 0 && r.index !== lastIndex) {
+          gaps.push(Math.max(0, at - lastEnd));
+          pieceGaps.push(Math.round(at - pieceFirst - (cursor - pieceOffset) / 24));
+          remaining.push(Math.round(withPads - at));
+          afterPads.push(Math.max(0, Math.round(at - withPads)));
+        }
+        if (lastIndex !== r.index) { pieceFirst = at; pieceOffset = cursor; }
+        withPads = Math.max(at, withPads) + r.samples / 24;
         lastEnd = Math.max(at, lastEnd) + r.samples / 24;
         lastIndex = r.index;
         cursor += r.samples;
@@ -110,7 +120,8 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
     expect(ends).toEqual(starts);
     expect(pads).toContain(0);
     expect(cursor).toBe(57_600);
-    console.log("real-time stub: lookahead", lookahead, "excess join gaps (ms)", gaps.map(Math.round));
+    console.log("real-time stub: lookahead", lookahead, "excess join gaps (ms)", gaps.map(Math.round),
+      "first-to-first excess", pieceGaps, "including plan pads", afterPads, "playable ms remaining at next arrival", remaining);
     expect((await s.api(path + "/play-end", "POST")).status).toBe(204);
   } finally { await s.stop(); }
 }, 15_000);
@@ -229,3 +240,35 @@ test("a broken prefetch is discarded before selection", async () => {
     expect(s.calls.filter(c => c.method === "POST").map(c => c.priority)).toEqual(["prefetch", "interactive"]);
   } finally { await s.stop(); }
 });
+
+test("a runaway retries the disclosed piece start once, fades both cuts, then skips and continues", async () => {
+  const s = service(true, text => text === "Runaway." ? "runaway" : "ok");
+  try {
+    const path = await s.create("Runaway. Continue.");
+    const events = await s.api(path + "/events");
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    const { total_samples } = await s.completions[0];
+    const retry = result.filter(r => r.type === "retry");
+    expect(retry).toEqual([expect.objectContaining({ index: 0, reason: "runaway_cut", cause: "duration_cap",
+      cut_at_sample: total_samples, sample_offset: total_samples, restart_utf16: 0, repeated_from_piece_start: true, excerpt: "Runaway." })]);
+    const skip = result.filter(r => r.type === "skip");
+    expect(skip).toEqual([expect.objectContaining({ index: 0, cut_at_sample: total_samples * 2, sample_offset: total_samples * 2 })]);
+    for (const cut of [retry[0], skip[0]]) {
+      const tail = result[cut.seq - 1];
+      expect(tail.samples).toBe(720);
+      expect(Buffer.from(tail.pcm, "base64").readInt16LE(1438)).toBe(0);
+    }
+    let cursor = 0;
+    result.forEach((r, seq) => {
+      expect(r.seq).toBe(seq);
+      expect(r.sample_offset).toBe(cursor);
+      if (r.type === "audio") cursor += r.samples;
+    });
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: total_samples * 2 + 9600 });
+    expect(await events.text()).toContain('"reason":"runaway_cut"');
+    const attempts = s.calls.filter(c => c.method === "POST" && c.text === "Runaway.");
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1].id).not.toBe(attempts[0].id);
+  } finally { await s.stop(); }
+}, 15_000);

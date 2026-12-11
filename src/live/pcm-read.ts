@@ -3,6 +3,7 @@ import type { planLiveSpeech } from "../plan/live.js";
 
 export const PCM_FORMAT = "pcm-ndjson-v1";
 export const JOB_AUDIO_LIMIT = 32 * 1024 * 1024;
+const FADE_SAMPLES = 720; // 30 ms at the negotiated 24 kHz.
 type Piece = ReturnType<typeof planLiveSpeech>[number];
 export interface PcmSource {
   start(text: string, priority: ClonePriority, onAudio: (audio: CloneAudio) => void | Promise<void>,
@@ -91,6 +92,7 @@ export function createPcmPrefetch() {
 
 export type PcmPieceResult =
   | { kind: "streamed"; value: { durationSeconds: number; synthesisMs: number; cached: boolean } }
+  | { kind: "skipped"; reason: "runaway_cut"; attempts: number }
   | { kind: "failed"; reason: "synthesis" };
 
 export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<boolean>,
@@ -121,6 +123,7 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
     return deletion;
   }
   function start(index: number) {
+    if (fenced) throw new Error("Read cancelled");
     const attempt = startPiece(source, pieces[index].text, "interactive");
     owned.add(attempt);
     return attempt;
@@ -129,6 +132,13 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
     let seq = 0, cursor = 0;
     const record = (type: string, data: object = {}) =>
       JSON.stringify({ type, seq: seq++, sample_offset: cursor, ...data }) + "\n";
+    const audio = (index: number, bytes: Buffer) => {
+      const samples = bytes.length / 2;
+      if ((cursor + samples) * 2 > JOB_AUDIO_LIMIT) throw new Error("Speech audio limit");
+      const line = record("audio", { index, samples, pcm: bytes.toString("base64") });
+      cursor += samples;
+      return line;
+    };
     yield record("read-start", { version: 1, sample_rate: 24_000, channels: 1, format: "s16le" });
     if (!await slot || fenced) return;
     try {
@@ -136,27 +146,56 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
       for (const piece of pieces) {
         if (fenced) return;
         const index = piece.index;
-        const attempt: Attempt = next ?? start(index);
+        let attempt: Attempt = next ?? start(index);
         next = undefined;
         const begin = cursor;
         yield record("piece-start", { index });
-        for await (const pcm of attempt.frames) {
+        const started = attempt.started;
+        let skipped = false;
+        for (let pass = 0; pass < 2; pass++) {
+          let tail: Buffer = Buffer.alloc(0);
+          for await (const pcm of attempt.frames) {
+            if (fenced) return;
+            if (!next && source.lookahead !== false && index + 1 < pieces.length) next = start(index + 1);
+            const current = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+            const buffered = tail.length ? Buffer.concat([tail, current]) : current;
+            const split = Math.max(0, buffered.length - FADE_SAMPLES * 2);
+            tail = buffered.subarray(split);
+            if (split) yield audio(index, buffered.subarray(0, split));
+          }
+          const end = await attempt.done;
           if (fenced) return;
-          if (!next && source.lookahead !== false && index + 1 < pieces.length) next = start(index + 1);
-          if ((cursor + pcm.length) * 2 > JOB_AUDIO_LIMIT) throw new Error("Speech audio limit");
-          const bytes = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-          const line = record("audio", { index, samples: pcm.length, pcm: bytes.toString("base64") });
-          cursor += pcm.length;
-          yield line;
+          owned.delete(attempt);
+          if (end.status !== "runaway_cut" && !(end.status === "ok" && end.total_samples)) {
+            throw new Error("Incomplete PCM piece");
+          }
+          if (end.status === "runaway_cut") {
+            const samples = tail.length / 2;
+            for (let i = 0; i < samples; i++) {
+              tail.writeInt16LE(Math.round(tail.readInt16LE(i * 2) * (samples - 1 - i) / Math.max(1, samples - 1)), i * 2);
+            }
+          }
+          if (tail.length) yield audio(index, tail);
+          if (end.status === "ok") break;
+          const detail = { index, reason: "runaway_cut", cause: end.reason, cut_at_sample: cursor,
+            excerpt: piece.text.replace(/\s+/g, " ").slice(0, 120) };
+          if (pass === 0) {
+            // The v1 daemon supplies no aligned words. Disclose the repeated fragment before replay.
+            yield record("retry", { ...detail, restart_utf16: 0, repeated_from_piece_start: true });
+            attempt = start(index);
+          } else {
+            skipped = true;
+            settle(index, { kind: "skipped", reason: "runaway_cut", attempts: 2 });
+            yield record("skip", detail);
+          }
         }
-        const end = await attempt.done;
-        if (fenced) return;
-        if (end.status !== "ok" || !end.total_samples) throw new Error("Incomplete PCM piece");
-        owned.delete(attempt);
-        settle(index, { kind: "streamed", value: { durationSeconds: (cursor - begin) / 24_000,
-          synthesisMs: cached && index === 0 ? 0 : performance.now() - attempt.started, cached: cached && index === 0 } });
-        yield record("piece-end", { index });
-        if (piece.padAfterSeconds) yield record("pad", { index, seconds: piece.padAfterSeconds });
+        if (!skipped) {
+          const hit = cached && index === 0;
+          settle(index, { kind: "streamed", value: { durationSeconds: (cursor - begin) / 24_000,
+            synthesisMs: hit ? 0 : performance.now() - started, cached: hit } });
+        }
+        yield record("piece-end", { index, status: skipped ? "skipped" : "ok" });
+        if (!skipped && piece.padAfterSeconds) yield record("pad", { index, seconds: piece.padAfterSeconds });
       }
       yield record("read-end", { status: "ok" });
       finished();

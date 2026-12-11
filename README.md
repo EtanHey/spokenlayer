@@ -120,6 +120,31 @@ Use `http://127.0.0.1:<port>`; the server binds IPv4 loopback.
 | `POST /v1/speak/:id/play-end` | `204` releases the playback slot after the client finishes playing. Queued jobs return `409`. |
 | `GET /v1/speak/:id/events` | `200 text/event-stream`: `queued` with `position` (zero for active) and `speakingClient`, then `piece-ready` with index, text, pad, duration, synthesis time and cache state; `piece-failed` with index, text, pad, a short excerpt, and reason `duration` or `generation-limit` for skipped pieces; then `done` for synthesis completion, `cancelled` or `error`. Set `?playback=1` to keep the stream open after `done`. Without it, the stream ends at `done` and reconnecting with its terminal `Last-Event-ID` gets `204`. Unknown IDs return `404`, cancelled IDs `410`. |
 
+A client with a streaming clone daemon can request `"playbackFormat":"pcm-ndjson-v1"`
+on Speak. When the 202 response echoes that format, open one
+`GET /v1/speak/:id/stream` with the same owner headers. Keep the playback SSE
+lease until the final sample and pad have played, then POST `play-end`. Stop with
+`DELETE /v1/speak/:id/stream`. This fences only the named read. A missing
+format in the 202 response selects the existing piece endpoint.
+
+The NDJSON response opens with `read-start` (version 1, 24 kHz mono s16le).
+Every record has a contiguous `seq` and a read-global `sample_offset`.
+`audio` carries the piece `index`, sample count `samples` and base64 `pcm`.
+`piece-start` and `piece-end` delimit pieces. Apply each `pad.seconds` on the
+playback clock while keeping the source cursor stationary. A runaway cut fades
+the final 30 ms of available audio. `retry` carries the global `cut_at_sample`
+and `repeated_from_piece_start` when word alignment is unavailable. A second
+cut emits `skip` with a reason and excerpt and continues to the next piece.
+Require exactly one final `read-end` with `status:"ok"` for successful completion.
+An error or truncated response after audio starts requires an explicit new read.
+
+PCM uses raw daemon samples with the selected model and voice reference.
+File-based EQ, tempo, loudness processing and the MP3/WAV disk cache belong to
+the piece path. A prefetch with the same playback format stages the first piece
+in memory and returns `202 {status:"prefetching", playbackFormat:"pcm-ndjson-v1"}`.
+A matching owner and opening text can claim that same attempt. Only validated
+complete PCM counts as a cache hit. Staged work expires after 30 seconds.
+
 The client plays pieces in index order and inserts `padAfterSeconds` as silence.
 Markdown code blocks are omitted, then the usual speech normalization and
 profile breathing pauses apply. Text predicted at twelve seconds or less is kept
