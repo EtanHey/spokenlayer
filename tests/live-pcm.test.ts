@@ -38,7 +38,7 @@ function service(lookahead = true, scenario: StubScenario | ((text: string) => S
   const blocked = Promise.withResolvers<number>();
   const patched = Promise.withResolvers<{ state: string; priority: string }>();
   const live = createLiveServer({ port: 0, profile: "fixture", plan: { policy },
-    synthesize: async () => { throw new Error("Unexpected legacy synthesis"); }, health: async () => ({ warm: true }),
+    abandonGraceMs: 700, synthesize: async () => { throw new Error("Unexpected legacy synthesis"); }, health: async () => ({ warm: true }),
     pcm: { lookahead, start: (text, priority, onAudio, onStart, signal) => {
       const attempt = startCloneStream({
         daemonUrl, authToken: "fixture", body: { text }, priority, onStart, signal,
@@ -308,7 +308,7 @@ test("stopping a paused HTTP reader releases the waiting read", async () => {
   } finally { await s.stop(); }
 });
 
-test("disconnecting an active audio response fences both attempts and lets the next owner play", async () => {
+test("a lost audio response fences attempts and releases the next owner after disconnect grace", async () => {
   const s = service();
   try {
     const first = await s.create("Opening words. Next piece.");
@@ -324,6 +324,8 @@ test("disconnecting an active audio response fences both attempts and lets the n
     const second = await s.create("Second.", "other");
     const queued = await s.api(second + "/stream", "GET", "other");
     await reader.cancel();
+    await Promise.allSettled(s.completions.slice(0, 2));
+    expect((await s.api(second + "/play-end", "POST", "other")).status).toBe(409);
     const result = [];
     for await (const r of records(queued)) result.push(r);
     expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok" });

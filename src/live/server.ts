@@ -366,7 +366,14 @@ export function createLiveServer(options: {
         if (request.method !== "GET") return json({ error: "Not found" }, 404);
         if (job.phase === "ended") return json({ error: "Playback ended" }, 410);
         const release = subscribe(job, request.signal);
-        const abandon = () => cancel(job);
+        const abandon = () => {
+          if (job.phase === "queued") { cancel(job); return; }
+          // A lost socket fences synthesis. The renderer may still have buffered audio to drain.
+          void job.pcm?.fence();
+          for (const piece of job.pieces) settle(piece, { kind: "failed", reason: "synthesis" });
+          job.synthesized = true;
+          idle(job);
+        };
         const stream = job.pcm.open(() => { request.signal.removeEventListener("abort", abandon); release(); }, abandon);
         if (!stream) { release(); return json({ error: "Stream already opened" }, 409); }
         request.signal.addEventListener("abort", abandon, { once: true });
