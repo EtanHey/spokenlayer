@@ -22,6 +22,16 @@ function rawRequest(port: number, headers: Record<string, string>, pathname = "/
   });
 }
 
+// Use a real socket close: older Bun fetch versions resolve body.cancel() without
+// closing an SSE connection, so that does not simulate a client disconnect.
+function openEvents(url: string, headers: Record<string, string> = {}) {
+  return new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
+    const req = request(url, { headers }, resolve);
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 const audio = { audio: Buffer.from("RIFF-test-audio"), contentType: "audio/wav", durationSeconds: 1, synthesisMs: 5, processingMs: 6, cached: false } satisfies
   Awaited<ReturnType<ReturnType<typeof createLiveSynthesizer>>>;
 
@@ -402,8 +412,9 @@ for (const client of ["events", "piece/0", "none"]) test(`abandoned ${client} cl
     const id = await postSpeech(url, "A request left behind.");
     await entered.promise;
     if (client === "events") {
-      const response = await fetch(`${url}/v1/speak/${id}/events`);
-      await response.body?.cancel();
+      const response = await openEvents(`${url}/v1/speak/${id}/events`);
+      expect(response.statusCode).toBe(200);
+      response.destroy();
     } else if (client === "piece/0") {
       const controller = new AbortController();
       const pending = fetch(`${url}/v1/speak/${id}/piece/0`, { signal: controller.signal }).catch(() => {});
@@ -756,22 +767,25 @@ test("playback SSE holds FIFO past the audio deadline and releases after disconn
   let waiting: Promise<Response> | undefined;
   try {
     const first = await postSpeech(url, "First.", a.Origin);
-    const stream = await fetch(`${url}/v1/speak/${first}/events?playback=1`, { headers: a });
-    const reader = stream.body!.getReader();
-    const decoder = new TextDecoder();
-    let events = "";
-    while (!events.includes("event: done\n")) {
-      const chunk = await reader.read();
-      if (chunk.done) throw new Error("SSE closed before done");
-      events += decoder.decode(chunk.value, { stream: true });
-    }
+    const stream = await openEvents(`${url}/v1/speak/${first}/events?playback=1`, a);
+    expect(stream.statusCode).toBe(200);
+    await new Promise<void>((resolve, reject) => {
+      let events = "";
+      stream.setEncoding("utf8");
+      stream.on("data", chunk => {
+        events += chunk;
+        if (events.includes("event: done\n")) resolve();
+      });
+      stream.once("end", () => reject(new Error("SSE closed before done")));
+      stream.once("error", reject);
+    });
     const next = await postSpeech(url, "Next.", b.Origin);
     waiting = fetch(`${url}/v1/speak/${next}/piece/0`, { headers: b });
     expect((await fetch(`${url}/v1/speak/${first}/piece/0`, { headers: a })).status).toBe(200);
     const afterOldDeadline = Bun.sleep(750).then(() => "elapsed");
     expect(await Promise.race([nextStarted.promise.then(() => "released"), afterOldDeadline])).toBe("elapsed");
     const disconnected = performance.now();
-    await reader.cancel();
+    stream.destroy();
     expect((await waiting).status).toBe(200);
     expect(performance.now() - disconnected).toBeGreaterThanOrEqual(grace - 5);
     expect((await fetch(`${url}/v1/speak/${first}/piece/0`, { headers: a })).status).toBe(410);
