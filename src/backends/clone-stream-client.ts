@@ -93,11 +93,8 @@ export function startCloneStream(options: StreamOptions) {
       method, headers, signal: AbortSignal.timeout(2000),
       body: method === "PATCH" ? JSON.stringify({ priority: "interactive" }) : undefined,
     });
-    try {
-      if (!response.ok) throw new CloneStreamError("http", `${method} failed (${response.status})`, response.status);
-    } finally {
-      await response.body?.cancel();
-    }
+    await response.arrayBuffer();
+    if (!response.ok) throw new CloneStreamError("http", `${method} failed (${response.status})`, response.status);
   }
   function cancel() {
     muted = true;
@@ -191,10 +188,18 @@ export function startCloneStream(options: StreamOptions) {
         "Expected an NDJSON response");
       const decoder = new TextDecoder("utf-8", { fatal: true });
       let pending = "";
-      for await (const bytes of response.body) {
-        const lines = (pending + decoder.decode(bytes, { stream: true })).split("\n");
-        pending = lines.pop()!;
-        for (const line of lines) accept(line);
+      const reader = response.body.getReader();
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          const lines = (pending + decoder.decode(chunk.value, { stream: true })).split("\n");
+          pending = lines.pop()!;
+          for (const line of lines) accept(line);
+        }
+      } finally {
+        // A malformed frame still needs a DELETE before the POST is disconnected.
+        reader.releaseLock();
       }
       pending += decoder.decode();
       if (pending) accept(pending);
@@ -204,13 +209,13 @@ export function startCloneStream(options: StreamOptions) {
     } catch (cause) {
       const failure = controller.signal.aborted ? controller.signal.reason : cause;
       disarm?.();
-      controller.abort();
-      if (!(failure instanceof CloneStreamError && failure.kind === "http")) {
-        try { await cancel(); }
-        catch (deleteError) {
-          throw new CloneStreamError(failure instanceof CloneStreamError ? failure.kind : "network",
-            "Stream failed and DELETE was unsuccessful", undefined, { cause: new AggregateError([failure, deleteError]) });
-        }
+      try {
+        if (!(failure instanceof CloneStreamError && failure.kind === "http")) await cancel();
+      } catch (deleteError) {
+        throw new CloneStreamError(failure instanceof CloneStreamError ? failure.kind : "network",
+          "Stream failed and DELETE was unsuccessful", undefined, { cause: new AggregateError([failure, deleteError]) });
+      } finally {
+        controller.abort();
       }
       throw failure instanceof CloneStreamError ? failure : new CloneStreamError("network", "Clone stream failed", undefined, { cause: failure });
     } finally {

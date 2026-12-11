@@ -10,10 +10,10 @@ const pace = 0.12;
 let child: ReturnType<typeof Bun.spawn>;
 let daemonUrl: string;
 beforeAll(async () => {
-  const process = Bun.spawn([Bun.which("bun")!, import.meta.dir + "/fixtures/voicelayer-stream/scripts/clone-stream-stub.ts",
+  const stubProcess = Bun.spawn([process.execPath, import.meta.dir + "/fixtures/voicelayer-stream/scripts/clone-stream-stub.ts",
     "--port", "0", "--pace", String(pace), "--token", authToken], { stdout: "pipe", stderr: "ignore" });
-  child = process;
-  const reader = process.stdout.getReader();
+  child = stubProcess;
+  const reader = stubProcess.stdout.getReader();
   const deadline = setTimeout(() => void reader.cancel(), 4000);
   try {
     let banner = "";
@@ -142,7 +142,7 @@ test("disconnect sends DELETE for this attempt and frees the worker", async () =
 });
 
 const localServers: ReturnType<typeof Bun.serve>[] = [];
-afterEach(() => { for (const server of localServers.splice(0)) server.stop(true); });
+afterEach(async () => { await Promise.all(localServers.splice(0).map(server => server.stop(true))); });
 const frame = (value: object) => JSON.stringify(value) + "\n";
 const start = (id: string, state = "generating") => ({
   type: "start", request_id: id.toUpperCase(), sample_rate: 24000, channels: 1, format: "s16le", queue_position: 0, state,
@@ -179,18 +179,22 @@ function wire(transform?: Transformer<Uint8Array, Uint8Array>) {
   } });
   localServers.push(server);
   const received: CloneAudio[] = [];
+  const deleteAfterDisconnect: boolean[] = [];
+  let postSignal: AbortSignal | null | undefined;
   const heard = Promise.withResolvers<void>();
   const stream = startCloneStream({
     daemonUrl: server.url.origin, body, authToken, clock,
     onAudio(f) { received.push(f); heard.resolve(); },
     fetchImpl: async (url, init) => {
+      if (init.method === "POST") postSignal = init.signal;
+      if (init.method === "DELETE") deleteAfterDisconnect.push(postSignal?.aborted === true);
       const response = await fetch(url, init);
       if (init.method !== "POST" || !transform) return response;
       return new Response(response.body!.pipeThrough(new TransformStream(transform)), { headers: response.headers });
     },
   });
   const write = async (text: string) => (await posted.promise).enqueue(new TextEncoder().encode(text));
-  return { ...stream, deletes, received, write, heard: heard.promise,
+  return { ...stream, deletes, deleteAfterDisconnect, received, write, heard: heard.promise,
     async send(value: object) {
       const parsed = armed.promise;
       await write(frame(value));
@@ -284,6 +288,8 @@ test.each([
   const s = wire();
   await s.write([start(s.requestId), ...frames(s.requestId)].map(frame).join(""));
   await s.close();
-  await expect(s.done).rejects.toMatchObject({ kind: "protocol" });
+  const failure = await s.done.catch(error => error);
+  expect(failure).toMatchObject({ kind: "protocol" });
+  expect(s.deleteAfterDisconnect).toEqual([false]);
   expect(s.deletes).toEqual(["/synthesize/" + s.requestId]);
 });
