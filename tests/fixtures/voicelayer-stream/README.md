@@ -1,0 +1,3 @@
+The stub and grammar validator are unmodified copies of `scripts/clone-stream-stub.ts` and `src/streaming/contract.ts` from [VoiceLayer PR #1068](https://github.com/EtanHey/voicelayer/pull/1068), commit [3c37e7ef36083d4e0d2aff914f7ad23bc33b9c53](https://github.com/EtanHey/voicelayer/tree/3c37e7ef36083d4e0d2aff914f7ad23bc33b9c53). The stub imports only the validator and Node built-ins. It generates synthetic PCM.
+
+This revision predates the state-frame amendment. The client integration tests use this process for the original grammar and a separate HTTP fixture for amended state frames and deadlines.
