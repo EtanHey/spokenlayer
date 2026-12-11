@@ -182,6 +182,14 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
           if (pass === 0) {
             // The v1 daemon supplies no aligned words. Disclose the repeated fragment before replay.
             yield { type: "retry", ...detail, restart_utf16: 0, repeated_from_piece_start: true };
+            // The daemon serves interactive requests FIFO: a queued lookahead would run before the retry
+            // and could fill its staging buffer, stalling both. Re-request it after the retry starts.
+            if (next) {
+              const stale = next;
+              next = undefined;
+              owned.delete(stale);
+              await stale.cancel().catch(() => {});
+            }
             attempt = start(index);
           } else {
             skipped = true;

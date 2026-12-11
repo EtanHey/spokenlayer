@@ -291,6 +291,22 @@ test("a runaway retries the disclosed piece start once, fades both cuts, then sk
   } finally { await s.stop(); }
 }, 15_000);
 
+test("a runaway retry is never queued behind the lookahead for the next piece", async () => {
+  const s = service(true, text => text === "Runaway." ? "runaway" : "ok");
+  try {
+    const path = await s.create("Runaway. Continue.");
+    for await (const r of records(await s.api(path + "/stream"))) void r;
+    const posts = s.calls.filter(c => c.method === "POST");
+    const lookahead = posts.find(c => c.text === "Continue.")!;
+    const retry = posts.filter(c => c.text === "Runaway.")[1];
+    const order = s.calls.map(c => c.method + ":" + c.id);
+    // The lookahead queued during the first attempt is cancelled before the retry is requested.
+    expect(order.indexOf("DELETE:" + lookahead.id)).toBeGreaterThan(-1);
+    expect(order.indexOf("DELETE:" + lookahead.id)).toBeLessThan(order.indexOf("POST:" + retry.id));
+    expect(posts.filter(c => c.text === "Continue.").length).toBeGreaterThanOrEqual(2);
+  } finally { await s.stop(); }
+}, 15_000);
+
 test("stopping a paused HTTP reader releases the waiting read", async () => {
   const s = service();
   try {
