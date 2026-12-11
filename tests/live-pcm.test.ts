@@ -36,9 +36,9 @@ function service(lookahead = true, scenario: StubScenario | ((text: string) => S
   const patched = Promise.withResolvers<{ state: string; priority: string }>();
   const live = createLiveServer({ port: 0, profile: "fixture", plan: { policy: "breathing" },
     synthesize: async () => { throw new Error("Unexpected legacy synthesis"); }, health: async () => ({ warm: true }),
-    pcm: { lookahead, start: (text, priority, onAudio, onStart) => {
+    pcm: { lookahead, start: (text, priority, onAudio, onStart, signal) => {
       const attempt = startCloneStream({
-      daemonUrl, authToken: "fixture", body: { text }, priority, onAudio, onStart,
+      daemonUrl, authToken: "fixture", body: { text }, priority, onAudio, onStart, signal,
       fetchImpl: async (url, init) => {
         const body = init.method === "POST" ? JSON.parse(String(init.body)) : {};
         calls.push({ id: body.request_id ?? url.split("/").pop(), method: init.method!, text: body.text, priority: body.priority });
@@ -82,6 +82,8 @@ async function* records(res: Response) {
 test.each([true, false])("three pieces share one sample clock with lookahead %s", async lookahead => {
   const s = service(lookahead);
   try {
+    const started = performance.now();
+    let firstMs = 0;
     const path = await s.create("Hello there. Second piece. Third piece.");
     let seq = 0, cursor = 0, lastEnd = 0, lastIndex = -1, withPads = 0;
     const afterPads = [], remaining = [], pieceGaps = [];
@@ -99,7 +101,11 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
       if (r.type === "audio") {
         expect(Buffer.from(r.pcm, "base64").byteLength).toBe(2 * r.samples);
         expect(r.samples).toBeGreaterThan(0);
-        if (lastIndex === -1) expect(s.calls.filter(c => c.method === "POST")).toHaveLength(lookahead ? 2 : 1);
+        if (lastIndex === -1) {
+          firstMs = Math.round(at - started);
+          expect(r.samples).toBe(7680 - 720);
+          expect(s.calls.filter(c => c.method === "POST")).toHaveLength(lookahead ? 2 : 1);
+        }
         if (lastIndex >= 0 && r.index !== lastIndex) {
           gaps.push(Math.max(0, at - lastEnd));
           pieceGaps.push(Math.round(at - pieceFirst - (cursor - pieceOffset) / 24));
@@ -120,7 +126,7 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
     expect(ends).toEqual(starts);
     expect(pads).toContain(0);
     expect(cursor).toBe(57_600);
-    console.log("real-time stub: lookahead", lookahead, "excess join gaps (ms)", gaps.map(Math.round),
+    console.log("real-time stub: lookahead", lookahead, "first PCM (ms)", firstMs, "excess join gaps (ms)", gaps.map(Math.round),
       "first-to-first excess", pieceGaps, "including plan pads", afterPads, "playable ms remaining at next arrival", remaining);
     expect((await s.api(path + "/play-end", "POST")).status).toBe(204);
   } finally { await s.stop(); }
@@ -136,7 +142,9 @@ test("job DELETE fences running and queued UUIDs, including during replacement",
     expect(posts).toHaveLength(2);
     expect((await s.api(old + "/stream", "DELETE", "stranger")).status).toBe(403);
     expect((await s.api(old + "/stream", "DELETE")).status).toBe(204);
-    for await (const r of lines) expect(r.type).not.toBe("audio");
+    const afterStop = [];
+    for await (const r of lines) afterStop.push(r);
+    expect(afterStop.map(r => [r.type, r.status])).toEqual([["read-end", "cancelled"]]);
     expect(s.calls.filter(c => c.method === "DELETE").map(c => c.id).sort()).toEqual(posts.map(c => c.id).sort());
 
     const next = await s.create("Fresh.");
@@ -272,3 +280,46 @@ test("a runaway retries the disclosed piece start once, fades both cuts, then sk
     expect(attempts[1].id).not.toBe(attempts[0].id);
   } finally { await s.stop(); }
 }, 15_000);
+
+test("stopping a paused HTTP reader releases the waiting read", async () => {
+  const s = service();
+  try {
+    const first = await s.create("Opening words. Queued synthesis.");
+    const paused = records(await s.api(first + "/stream"));
+    while ((await paused.next()).value.type !== "audio") {}
+    const second = await s.create("Second.", "other");
+    const queued = await s.api(second + "/stream", "GET", "other");
+    expect((await s.api(second + "/play-end", "POST", "other")).status).toBe(409);
+    // Neither a reader pull nor a resume is needed to acknowledge Stop.
+    expect((await s.api(first + "/stream", "DELETE")).status).toBe(204);
+    expect((await paused.next()).value).toMatchObject({ type: "read-end", status: "cancelled" });
+    expect((await paused.next()).done).toBe(true);
+    const result = [];
+    for await (const r of records(queued)) result.push(r);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok" });
+  } finally { await s.stop(); }
+});
+
+test("disconnecting an active audio response fences both attempts and lets the next owner play", async () => {
+  const s = service();
+  try {
+    const first = await s.create("Opening words. Next piece.");
+    const stream = await s.api(first + "/stream");
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+    let prefix = "";
+    while (!prefix.includes('"type":"audio"')) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new Error("Missing PCM before disconnect");
+      prefix += decoder.decode(chunk.value);
+    }
+    const second = await s.create("Second.", "other");
+    const queued = await s.api(second + "/stream", "GET", "other");
+    await reader.cancel();
+    const result = [];
+    for await (const r of records(queued)) result.push(r);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok" });
+    expect(s.calls.filter(c => c.method === "DELETE").map(c => c.id).sort())
+      .toEqual(s.calls.filter(c => c.method === "POST").slice(0, 2).map(c => c.id).sort());
+  } finally { await s.stop(); }
+}, 8000);

@@ -497,12 +497,14 @@ export function createLiveServer(options: {
     server,
     async stop() {
       stopped = true;
-      pcmPrefetch.take();
+      const dropPrefetch = pcmPrefetch.stop();
       warmController?.abort();
       abortPrefetches();
       clearInterval(timer);
       for (const job of jobs.values()) cancel(job);
       await server.stop(true);
+      await Promise.allSettled([...jobs.values()].map(job => job.pcm?.fence()));
+      await dropPrefetch;
       await Promise.all(tasks);
       await warming;
     },

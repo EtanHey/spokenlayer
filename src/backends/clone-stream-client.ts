@@ -79,7 +79,7 @@ interface StreamOptions {
   clock?: Clock;
 }
 
-/** Starts one attempt immediately. Audio is delivered synchronously as frames arrive. */
+/** Starts one attempt immediately. A consumer may pause reads until it has space for more PCM. */
 export function startCloneStream(options: StreamOptions) {
   const requestId = crypto.randomUUID();
   const url = options.daemonUrl.replace(/\/+$/, "") + "/synthesize";
