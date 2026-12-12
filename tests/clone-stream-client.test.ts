@@ -151,7 +151,9 @@ const audio = { type: "audio", seq: 0, sample_offset: 0, samples: 2, pcm: "AID/f
 const end = (samples: number) => ({ type: "end", status: "ok", duration_ms: samples / 24, total_samples: samples });
 
 // Drive network writes one at a time and observe each parsed frame via the next deadline registration.
-function wire(transform?: Transformer<Uint8Array, Uint8Array>) {
+function wire(transform?: Transformer<Uint8Array, Uint8Array>, options: {
+  signal?: AbortSignal; drain?: Promise<void>; failFirstDelete?: boolean;
+} = {}) {
   let now = 0;
   let alarm: { at: number; fire(): void } | undefined;
   let armed = Promise.withResolvers<void>();
@@ -170,6 +172,7 @@ function wire(transform?: Transformer<Uint8Array, Uint8Array>) {
     if (request.headers.get("authorization") !== "Bearer " + authToken) return new Response(null, { status: 401 });
     if (request.method === "DELETE") {
       deletes.push(new URL(request.url).pathname);
+      if (options.failFirstDelete && deletes.length === 1) return new Response(null, { status: 503 });
       return Response.json({ state: "running" });
     }
     const fields = await request.json() as Record<string, unknown>;
@@ -184,7 +187,8 @@ function wire(transform?: Transformer<Uint8Array, Uint8Array>) {
   const heard = Promise.withResolvers<void>();
   const stream = startCloneStream({
     daemonUrl: server.url.origin, body, authToken, clock,
-    onAudio(f) { received.push(f); heard.resolve(); },
+    signal: options.signal,
+    onAudio(f) { received.push(f); heard.resolve(); return options.drain; },
     fetchImpl: async (url, init) => {
       if (init.method === "POST") postSignal = init.signal;
       if (init.method === "DELETE") deleteAfterDisconnect.push(postSignal?.aborted === true);
@@ -241,6 +245,46 @@ test.each(["start", "queued", "loading", "generating", "audio"] as const)("%s ti
   }
   await expect(s.done).rejects.toMatchObject({ kind: "timeout" });
   expect(s.deletes).toEqual(["/synthesize/" + s.requestId]);
+});
+
+test("failed DELETE disconnects the queued POST and allows a second cancel", async () => {
+  const s = wire(undefined, { failFirstDelete: true });
+  const done = s.done.catch(error => error);
+  await s.send(start(s.requestId, "queued"));
+  await expect(s.cancel()).rejects.toMatchObject({ kind: "http", status: 503 });
+  try {
+    expect(await Promise.race([done, Bun.sleep(500).then(() => "still connected")])).toMatchObject({ kind: "disconnect" });
+    await s.cancel();
+    expect(s.deleteAfterDisconnect).toEqual([false, true]);
+    expect(s.deletes).toEqual(Array(2).fill("/synthesize/" + s.requestId));
+  } finally { s.advance(5001); await done; }
+});
+
+test("abort interrupts an unresolved audio drain and cleans up the POST", async () => {
+  const abort = new AbortController();
+  const drain = Promise.withResolvers<void>();
+  const s = wire(undefined, { signal: abort.signal, drain: drain.promise });
+  const done = s.done.catch(error => error);
+  await s.write(frame(start(s.requestId)) + frame(audio) + frame({ ...audio, seq: 1, sample_offset: 2 }));
+  await s.heard;
+  abort.abort();
+  try {
+    expect(await Promise.race([done, Bun.sleep(500).then(() => "still draining")])).toMatchObject({ kind: "disconnect" });
+    expect(s.received.map(f => f.seq)).toEqual([0]);
+    expect(s.deletes).toEqual(["/synthesize/" + s.requestId]);
+  } finally { drain.resolve(); await done; }
+});
+
+test("local drain suspends the frame clock and resumes with a fresh deadline", async () => {
+  const drain = Promise.withResolvers<void>();
+  const s = wire(undefined, { drain: drain.promise });
+  const done = s.done.catch(error => error);
+  await s.write(frame(start(s.requestId)) + frame(audio));
+  await s.heard;
+  s.advance(31_000);
+  drain.resolve();
+  await s.write(frame(end(2)));
+  expect(await done).toMatchObject({ status: "ok" });
 });
 
 test("cancel discards already buffered PCM after the DELETE reply", async () => {

@@ -72,13 +72,13 @@ interface StreamOptions {
   authToken: string;
   body: object;
   priority?: ClonePriority;
-  onAudio: (frame: CloneAudio) => void;
+  onAudio: (frame: CloneAudio) => void | Promise<void>;
   signal?: AbortSignal;
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   clock?: Clock;
 }
 
-/** Starts one attempt immediately. Audio is delivered synchronously as frames arrive. */
+/** Starts one attempt immediately. A consumer may pause reads until it has space for more PCM. */
 export function startCloneStream(options: StreamOptions) {
   const requestId = crypto.randomUUID();
   const url = options.daemonUrl.replace(/\/+$/, "") + "/synthesize";
@@ -87,6 +87,7 @@ export function startCloneStream(options: StreamOptions) {
   const clock = options.clock ?? systemClock;
   const controller = new AbortController();
   let muted = false;
+  let resumeDrain: (() => void) | undefined;
   let deleteReply: Promise<void> | undefined;
   async function control(method: "DELETE" | "PATCH") {
     const response = await send(url + "/" + requestId, {
@@ -98,7 +99,12 @@ export function startCloneStream(options: StreamOptions) {
   }
   function cancel() {
     muted = true;
-    return deleteReply ??= control("DELETE");
+    resumeDrain?.();
+    return deleteReply ??= control("DELETE").catch(error => {
+      deleteReply = undefined;
+      disconnect();
+      throw error;
+    });
   }
   function disconnect() {
     controller.abort(new CloneStreamError("disconnect", "Stream disconnected by caller"));
@@ -129,7 +135,7 @@ export function startCloneStream(options: StreamOptions) {
     if (value === "loading") audioDeadline = now + 10_000;
     if (value === "generating") audioDeadline = Math.min(audioDeadline, now + 3000);
   }
-  function accept(line: string) {
+  async function accept(line: string) {
     controller.signal.throwIfAborted();
     const now = clock.now();
     if (now > Math.min(frameDeadline, audioDeadline)) throw timeout();
@@ -161,7 +167,24 @@ export function startCloneStream(options: StreamOptions) {
       if (!muted) {
         const pcm = new Int16Array(frame.samples);
         for (let i = 0; i < pcm.length; i++) pcm[i] = bytes.readInt16LE(i * 2);
-        options.onAudio({ seq: frame.seq, sampleOffset, pcm });
+        const drain = options.onAudio({ seq: frame.seq, sampleOffset, pcm });
+        if (drain) {
+          // The frame clock measures upstream silence only while we are pulling.
+          disarm?.();
+          const wake = Promise.withResolvers<void>();
+          resumeDrain = () => wake.resolve();
+          controller.signal.addEventListener("abort", resumeDrain, { once: true });
+          try {
+            if (!muted && !controller.signal.aborted) await Promise.race([drain, wake.promise]);
+          } finally {
+            controller.signal.removeEventListener("abort", resumeDrain);
+            resumeDrain = undefined;
+          }
+          controller.signal.throwIfAborted();
+          frameDeadline = clock.now() + 5000;
+          arm();
+          return;
+        }
       }
     } else if (frame.type === "end") {
       end = terminal(frame, nextOffset);
@@ -196,7 +219,7 @@ export function startCloneStream(options: StreamOptions) {
           if (chunk.done) break;
           const lines = (pending + decoder.decode(chunk.value, { stream: true })).split("\n");
           pending = lines.pop()!;
-          for (const line of lines) accept(line);
+          for (const line of lines) await accept(line);
           // The daemon may hold the connection open after `end`; the request is complete.
           if (end) {
             await reader.cancel().catch(() => {});
@@ -208,7 +231,7 @@ export function startCloneStream(options: StreamOptions) {
         reader.releaseLock();
       }
       pending += decoder.decode();
-      if (pending) accept(pending);
+      if (pending) await accept(pending);
       controller.signal.throwIfAborted();
       requireFrame(end, "Stream closed without end");
       return end;
@@ -216,7 +239,9 @@ export function startCloneStream(options: StreamOptions) {
       const failure = controller.signal.aborted ? controller.signal.reason : cause;
       disarm?.();
       try {
-        if (!(failure instanceof CloneStreamError && failure.kind === "http")) await cancel();
+        // An explicit cancel already attempted DELETE. Its caller owns any retry.
+        if (muted) await deleteReply;
+        else if (!(failure instanceof CloneStreamError && failure.kind === "http")) await cancel();
       } catch (deleteError) {
         throw new CloneStreamError(failure instanceof CloneStreamError ? failure.kind : "network",
           "Stream failed and DELETE was unsuccessful", undefined, { cause: new AggregateError([failure, deleteError]) });
