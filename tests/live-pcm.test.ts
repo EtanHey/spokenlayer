@@ -632,7 +632,11 @@ test.each([false, true])("pause release drains staged PCM before retry or skip, 
         break;
       }
     }
-    expect(Buffer.concat(chunks).equals(Buffer.from(stubSignal(0, samples).buffer))).toBe(true);
+    // The release cut gets the same 30 ms fade as a runaway cut; everything before it is exact.
+    const got = Buffer.concat(chunks), want = Buffer.from(stubSignal(0, samples).buffer), exact = want.length - 720 * 2;
+    expect(got.length).toBe(want.length);
+    expect(got.subarray(0, exact).equals(want.subarray(0, exact))).toBe(true);
+    expect(got.readInt16LE(got.length - 2)).toBe(0);
     expect(notices.map(r => r.type)).toEqual(runaway ? ["retry", "skip"] : ["retry"]);
     expect(notices[0]).toMatchObject({ restart_utf16: 0, repeated_from_piece_start: true });
     expect(starts).toHaveLength(2);
@@ -723,3 +727,46 @@ test.each(["rejected", "cancelled", "error", "then runaway"])(
       expect(starts.filter(t => t === "Second.")).toHaveLength(2);
     } finally { fail.resolve(); await read.fence(); }
   });
+
+test("a release racing the last frame of a complete piece plays it once", async () => {
+  const released = Promise.withResolvers<void>();
+  const starts: string[] = [];
+  const pieces = ["First.", "Second."].map((text, index) => ({ index, text, padAfterSeconds: 0 }));
+  const read = createPcmRead({
+    pauseReleaseMs: 60,
+    start(text, _priority, onAudio, onStart) {
+      starts.push(text);
+      onStart();
+      let cancelled = false;
+      const done = (async () => {
+        if (text !== "First.") {
+          await onAudio({ seq: 0, sampleOffset: 0, pcm: new Int16Array(960) });
+          if (cancelled) return { status: "cancelled" as const, reason: "client", total_samples: 0, duration_ms: 0 };
+          return { status: "ok" as const, total_samples: 960, duration_ms: 40 };
+        }
+        await onAudio({ seq: 0, sampleOffset: 0, pcm: new Int16Array(960) });
+        // This last frame fills the 512 KiB staging buffer; only `end` remains unread.
+        await onAudio({ seq: 1, sampleOffset: 960, pcm: new Int16Array(262_144).fill(1000) });
+        return { status: "ok" as const, total_samples: 263_104, duration_ms: 10_963 };
+      })();
+      return { requestId: crypto.randomUUID(), done, async cancel() {
+        cancelled = true;
+        if (text === "First.") released.resolve();
+      }, async promote() {} };
+    },
+  }, pieces, Promise.resolve(true), () => {}, () => {});
+  try {
+    const reader = read.open(() => {}, () => {})!.getReader();
+    const result = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const r = JSON.parse(new TextDecoder().decode(value));
+      result.push(r);
+      if (r.type === "piece-start" && r.index === 0) await released.promise;
+    }
+    expect(result.filter(r => r.type === "retry" || r.type === "skip")).toEqual([]);
+    expect(starts.filter(t => t === "First.")).toHaveLength(1);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 263_104 + 960 });
+  } finally { released.resolve(); await read.fence(); }
+});

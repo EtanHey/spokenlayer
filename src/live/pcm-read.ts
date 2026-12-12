@@ -26,6 +26,7 @@ function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
   let space: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let released = false;
+  let received = 0;
   let onRelease: (() => void) | undefined;
   const unblock = () => {
     clearTimeout(releaseTimer);
@@ -44,6 +45,7 @@ function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
   const admitted = Promise.withResolvers<void>();
   const started = performance.now();
   const handle = source.start(text, priority, ({ pcm }) => {
+    received += pcm.length;
     output.enqueue(pcm);
     if ((output.desiredSize ?? 0) > 0) return;
     space = Promise.withResolvers<void>();
@@ -65,7 +67,9 @@ function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
   }).then(async end => {
     if (released) await cancelling?.catch(() => {});
     output.close();
-    if (released || !end) return { status: "pause_release" as const };
+    // A release can race the final `end`: a piece whose every sample is staged plays once.
+    const complete = end?.status === "ok" && end.total_samples === received;
+    if (!end || (released && !complete)) return { status: "pause_release" as const };
     terminal = end;
     return end;
   }, error => { failed = true; output.error(error); throw error; }).finally(unblock);
@@ -248,14 +252,18 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
             continue;
           }
           owned.delete(attempt);
-          if (end.status === "runaway_cut") {
+          if (end.status === "runaway_cut" || end.status === "pause_release") {
             const samples = tail.length / 2;
             for (let i = 0; i < samples; i++) {
               tail.writeInt16LE(Math.round(tail.readInt16LE(i * 2) * (samples - 1 - i) / Math.max(1, samples - 1)), i * 2);
             }
           }
           if (tail.length) yield* audio(index, tail);
-          if (end.status === "ok") break;
+          if (end.status === "ok") {
+            // A release that raced a complete piece still cancelled its lookahead.
+            if (attempt.released()) await discardPendingLookahead();
+            break;
+          }
           const reason = end.status === "pause_release" ? "pause_release" : "runaway_cut";
           const detail = { index, reason, cause: end.status === "runaway_cut" ? end.reason : undefined, cut_at_sample: cursor,
             excerpt: piece.text.replace(/\s+/g, " ").slice(0, 120) };

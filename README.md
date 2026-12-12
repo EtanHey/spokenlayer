@@ -139,9 +139,9 @@ Require exactly one final `read-end` with `status:"ok"` for successful completio
 An error or truncated response after audio starts requires an explicit new read.
 
 When a 512 KiB PCM staging buffer stays full without a pull for 60 seconds
-(`live --pause-release-ms 60000`), the server releases the upstream worker.
+(`live --pause-release-ms 60000`, at least 45000), the server releases the upstream worker.
 The playback lease stays active. On resume the client receives the buffered
-samples, then a `retry` with reason `pause_release` before the piece repeats
+samples, faded over 30 ms, then a `retry` with reason `pause_release` before the piece repeats
 from its start. A fully received piece plays once. A failed lookahead
 can restart silently until the piece emits its first audio record, even after
 `piece-start`. This recovery, pause releases and runaway cuts share one

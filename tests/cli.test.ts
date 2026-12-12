@@ -191,7 +191,8 @@ test("qwen3-lora-preflight reports prepared run readiness", async () => {
 test("live rejects an invalid PCM pause release interval before loading a profile", async () => {
   const dataDir = createTempDir();
   try {
-    for (const value of ["0", "1.5", "2147483648"]) {
+    // Below about 45 s a lookahead waiting behind normal playback would be released and repeated.
+    for (const value of ["0", "1.5", "44999", "2147483648"]) {
       await expect(runNarrationLayer(["live", "--profile", "missing-profile", "--pause-release-ms", value], dataDir))
         .rejects.toThrow("Invalid PCM pause release interval");
     }

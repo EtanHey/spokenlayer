@@ -307,7 +307,7 @@ export async function main() {
       if (!Number.isFinite(laterSeconds) || laterSeconds < 8 || laterSeconds > 90) throw new Error("--later-seconds must be 8..90");
       if (!Number.isFinite(noSplitUnderSeconds) || noSplitUnderSeconds < 0 || noSplitUnderSeconds > 60) throw new Error("--no-split-under-seconds must be 0..60");
       const pauseReleaseMs = Number(flagValue(args, "--pause-release-ms") ?? 60_000);
-      if (!Number.isInteger(pauseReleaseMs) || pauseReleaseMs < 1 || pauseReleaseMs > 2_147_483_647) {
+      if (!Number.isInteger(pauseReleaseMs) || pauseReleaseMs < 45_000 || pauseReleaseMs > 2_147_483_647) {
         throw new Error("Invalid PCM pause release interval");
       }
       const config = await resolveLiveConfig(flagValue(args, "--profile"));
