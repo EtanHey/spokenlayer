@@ -3,7 +3,7 @@ import path from "node:path";
 import ts from "typescript";
 
 // Whole-program type-check cost grows with the source tree; hosted runners are about 3x slower.
-test("exactly one module constructs daemon HTTP requests", () => {
+test("only daemon backends construct daemon HTTP requests", () => {
   const root = path.resolve(import.meta.dir, "../..");
   const files = ["src", "bin"].flatMap(dir => [...new Bun.Glob("**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}").scanSync({ cwd: path.join(root, dir), absolute: true })]);
   const config = ts.readConfigFile(path.join(root, "tsconfig.json"), ts.sys.readFile);
@@ -18,8 +18,7 @@ test("exactly one module constructs daemon HTTP requests", () => {
       if (ts.isCallExpression(node)) {
         const signature = checker.getResolvedSignature(node);
         // Inspect the transport signature, not the callee spelling or URL literal.
-        // Aliases, injected fetch, and URLs stored in variables still count. Until
-        // another HTTP backend exists, every Response-returning transport belongs here.
+        // Aliases, injected fetch, and URLs stored in variables still count.
         const returnsResponse = signature && checker.typeToString(checker.getReturnTypeOfSignature(signature)) === "Promise<Response>";
         if (returnsResponse) modules.add(path.relative(root, file));
       }
@@ -27,5 +26,5 @@ test("exactly one module constructs daemon HTTP requests", () => {
     };
     visit(source);
   }
-  expect([...modules].sort()).toEqual(["src/backends/qwen3-daemon.ts"]);
+  expect([...modules].sort()).toEqual(["src/backends/clone-stream-client.ts", "src/backends/qwen3-daemon.ts"]);
 }, 30_000);
