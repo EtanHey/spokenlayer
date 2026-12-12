@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { connect } from "node:net";
 import { once } from "node:events";
+import { clonePcmSource, createPcmRead } from "../src/live/pcm-read";
 import { createLiveServer } from "../src/live/server";
 import { startCloneStream } from "../src/backends/clone-stream-client";
 import type { StubScenario } from "./fixtures/voicelayer-stream/scripts/clone-stream-stub";
@@ -34,7 +35,7 @@ afterAll(async () => { await stub?.stop(); });
 
 const playbackFormat = "pcm-ndjson-v1";
 function service(lookahead = true, scenario: StubScenario | ((text: string) => StubScenario) = "ok",
-  policy: "breathing" | "whole" = "breathing", daemonUrl = stub.url) {
+  policy: "breathing" | "whole" = "breathing", daemonUrl = stub.url, onDelete?: () => Promise<Response>) {
   const calls: { id: string; method: string; text?: string; priority?: string }[] = [];
   const completions: ReturnType<typeof startCloneStream>["done"][] = [];
   const blocked = Promise.withResolvers<number>();
@@ -52,6 +53,7 @@ function service(lookahead = true, scenario: StubScenario | ((text: string) => S
         fetchImpl: async (url, init) => {
           const body = init.method === "POST" ? JSON.parse(String(init.body)) : {};
           calls.push({ id: body.request_id ?? url.split("/").pop(), method: init.method!, text: body.text, priority: body.priority });
+          if (init.method === "DELETE" && onDelete) return onDelete();
           const headers = new Headers(init.headers);
           headers.set("X-Stub-Scenario", typeof scenario === "string" ? scenario : scenario(text));
           const res = await fetch(url, { ...init, headers });
@@ -111,9 +113,10 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
       if (r.type === "audio") {
         expect(Buffer.from(r.pcm, "base64").byteLength).toBe(2 * r.samples);
         expect(r.samples).toBeGreaterThan(0);
+        expect(r.samples).toBeLessThanOrEqual(4800);
         if (lastIndex === -1) {
           firstMs = Math.round(at - started);
-          expect(r.samples).toBe(7680 - 720);
+          expect(r.samples).toBe(4800);
           expect(s.calls.filter(c => c.method === "POST")).toHaveLength(lookahead ? 2 : 1);
         }
         if (lastIndex >= 0 && r.index !== lastIndex) {
@@ -142,12 +145,20 @@ test.each([true, false])("three pieces share one sample clock with lookahead %s"
   } finally { await s.stop(); }
 }, 15_000);
 
+// Stop after the first upstream frame, including both records already on the wire.
+async function firstStubFrame(lines: ReturnType<typeof records>) {
+  let first;
+  do { first = (await lines.next()).value; } while (first.type !== "audio");
+  expect(first.samples).toBe(4800);
+  expect((await lines.next()).value).toMatchObject({ type: "audio", sample_offset: 4800, samples: 7680 - 720 - 4800 });
+}
+
 test("job DELETE fences running and queued UUIDs, including during replacement", async () => {
   const s = service();
   try {
     const old = await s.create("First piece. Another piece. Third piece.");
     const lines = records(await s.api(old + "/stream"));
-    while ((await lines.next()).value.type !== "audio") {}
+    await firstStubFrame(lines);
     const posts = s.calls.filter(c => c.method === "POST");
     expect(posts).toHaveLength(2);
     expect((await s.api(old + "/stream", "DELETE", "stranger")).status).toBe(403);
@@ -312,7 +323,7 @@ test("stopping a paused HTTP reader releases the waiting read", async () => {
   try {
     const first = await s.create("Opening words. Queued synthesis.");
     const paused = records(await s.api(first + "/stream"));
-    while ((await paused.next()).value.type !== "audio") {}
+    await firstStubFrame(paused);
     const second = await s.create("Second.", "other");
     const queued = await s.api(second + "/stream", "GET", "other");
     expect((await s.api(second + "/play-end", "POST", "other")).status).toBe(409);
@@ -374,3 +385,156 @@ test.each([false, true])("a full prefetch buffer recovers when the daemon has al
     expect(s.calls[1].id).toBe(s.calls[0].id);
   } finally { await s.stop(); await fast.stop(); }
 }, 5000);
+
+// Keep the stub in its own process and shorten only the local 30 s stall/expiry timers.
+async function shortStallWindow(run: () => Promise<void>) {
+  const original = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, ms?: number, ...args: unknown[]) =>
+    original(callback, ms === 30_000 ? 100 : ms, ...args)) as typeof setTimeout;
+  try { await run(); } finally { globalThis.setTimeout = original; }
+}
+
+test.each([false, true])("a paused read resumes past the stall window with every piece intact, queued timeout %s", async timeout => {
+  const fast = await launchStub(0.05);
+  const blocked = Promise.withResolvers<void>();
+  const source = clonePcmSource({ daemonUrl: fast.url, authToken: "fixture", referenceClip: "unused", referenceText: "unused" });
+  let nextRequests = 0;
+  const pieces = ["word ".repeat(60).trim(), "Next."].map((text, index) => ({ index, text, padAfterSeconds: 0 }));
+  const read = createPcmRead({
+    start(text, priority, onAudio, onStart, signal) {
+      // The pinned stub has no queued heartbeats. Expire only the speculative request.
+      if (text === "Next." && ++nextRequests === 1 && timeout) {
+        return startCloneStream({ daemonUrl: fast.url, authToken: "fixture", body: { text }, priority, onAudio, onStart, signal,
+          clock: { now: () => performance.now(), schedule(callback, ms) {
+            const timer = setTimeout(callback, ms > 4000 ? 100 : ms);
+            return () => clearTimeout(timer);
+          } },
+        });
+      }
+      return source.start(text, priority, frame => {
+        const drain = onAudio(frame);
+        if (drain) blocked.resolve();
+        return drain;
+      }, onStart, signal);
+    },
+  }, pieces, Promise.resolve(true), () => {}, () => {});
+  try {
+    await shortStallWindow(async () => {
+      // Read directly so HTTP buffering cannot drain the producer during the pause.
+      const stream = read.open(() => {}, () => {})!;
+      const lines = records(new Response(stream, { headers: { "Content-Type": "application/x-ndjson" } }));
+      while ((await lines.next()).value.type !== "audio") {}
+      await blocked.promise;
+      await Bun.sleep(200);
+      const rest = [];
+      for await (const r of lines) rest.push(r);
+      expect(rest.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 61 * 9600 });
+      expect(rest.filter(r => r.type === "piece-end").map(r => r.index)).toEqual([0, 1]);
+      expect(nextRequests).toBe(timeout ? 2 : 1);
+    });
+  } finally { await read.fence().catch(() => {}); await fast.stop(); }
+});
+
+test("a large daemon frame splits into ordered records of at most 4800 samples", async () => {
+  const pcm = Int16Array.from({ length: 30_720 }, (_, i) => i);
+  const read = createPcmRead({
+    start(_text, _priority, onAudio, onStart) {
+      onStart();
+      const done = Promise.resolve(onAudio({ seq: 0, sampleOffset: 0, pcm })).then(() =>
+        ({ status: "ok" as const, total_samples: pcm.length, duration_ms: pcm.length / 24 }));
+      return { requestId: crypto.randomUUID(), done, async cancel() {}, async promote() {} };
+    },
+  }, [{ index: 0, text: "Large.", padAfterSeconds: 0 }], Promise.resolve(true), () => {}, () => {});
+  const stream = read.open(() => {}, () => {})!;
+  const chunks: Buffer[] = [];
+  let seq = 0, offset = 0;
+  for await (const r of records(new Response(stream, { headers: { "Content-Type": "application/x-ndjson" } }))) {
+    expect(r.seq).toBe(seq++);
+    expect(r.sample_offset).toBe(offset);
+    if (r.type === "audio") {
+      expect(r.samples).toBeLessThanOrEqual(4800);
+      const bytes = Buffer.from(r.pcm, "base64");
+      expect(bytes.length).toBe(2 * r.samples);
+      chunks.push(bytes);
+      offset += r.samples;
+    }
+  }
+  expect(offset).toBe(pcm.length);
+  expect(Buffer.concat(chunks).equals(Buffer.from(pcm.buffer))).toBe(true);
+});
+
+test.each([false, true])("losing PCM keeps the playback lease past grace, reconnect %s", async reconnect => {
+  const s = service();
+  const socket = connect(s.server.port!, "localhost");
+  try {
+    const first = await s.create("Opening words. Next piece.");
+    const lease = reconnect ? undefined : await s.api(first + "/events?playback=1");
+    socket.write(`GET /v1/${first}/stream HTTP/1.1\r\nHost: localhost:${s.server.port}\r\nX-SpokenLayer-Client: desktop\r\n\r\n`);
+    let prefix = "";
+    while (!prefix.includes('"type":"audio"')) {
+      const [chunk] = await once(socket, "data", { signal: AbortSignal.timeout(3000) });
+      prefix += chunk.toString();
+    }
+    const second = await s.create("Second.", "other");
+    const queued = await s.api(second + "/stream", "GET", "other");
+    socket.destroy();
+    expect(await (await s.api(first + "/events")).text()).toContain("event: error");
+    const playback = lease ?? await fetch(`http://localhost:${s.server.port}/v1/${first}/events?playback=1`, {
+      headers: { "X-SpokenLayer-Client": "desktop", "Last-Event-ID": "3" }, signal: AbortSignal.timeout(4000),
+    });
+    expect(playback.status).toBe(200);
+    await Bun.sleep(900);
+    expect(s.calls.filter(c => c.text === "Second.")).toHaveLength(0);
+    expect((await s.api(first + "/play-end", "POST")).status).toBe(204);
+    const events = await playback.text();
+    if (!reconnect) expect(events).toContain("event: error");
+    expect(events).toContain("event: cancelled");
+    expect(await queued.text()).toContain('"status":"ok"');
+  } finally { socket.destroy(); await s.stop(); }
+}, 8000);
+
+test("Stop waits for an in-flight lookahead DELETE and reports failure", async () => {
+  const fast = await launchStub(0.05);
+  const deleting = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const s = service(true, text => text === "Runaway." ? "runaway" : "ok", "breathing", fast.url,
+    async () => { deleting.resolve(); await release.promise; return new Response(null, { status: 503 }); });
+  try {
+    const path = await s.create("Runaway. Continue.");
+    const stream = await s.api(path + "/stream");
+    await deleting.promise;
+    const stopped = s.api(path + "/stream", "DELETE").then(res => res.status);
+    expect(await Promise.race([stopped, Bun.sleep(100).then(() => "pending")])).toBe("pending");
+    release.resolve();
+    expect(await stopped).toBe(502);
+    expect(s.calls.filter(c => c.method === "DELETE")).toHaveLength(1);
+    expect(await stream.text()).toContain('"status":"cancelled"');
+  } finally { release.resolve(); await s.stop(); await fast.stop(); }
+});
+
+test.each(["failed", "expired"])("a queued %s prefetch stays speculative and restarts fresh", async reason => {
+  let broken = reason === "failed";
+  const s = service(true, text => broken && text === "Selected." ? "engine-gone" : "ok");
+  try {
+    const first = await s.create("First.");
+    await (await s.api(first + "/stream")).text();
+    const text = "Selected.";
+    const exercise = async () => {
+      await s.api("prefetch", "POST", "other", { text, format: "plain", playbackFormat });
+      const path = await s.create(text, "other");
+      const queued = await s.api(path + "/stream", "GET", "other");
+      const [completion] = await Promise.allSettled([s.completions[1]]);
+      if (reason === "failed") expect(completion.status).toBe("rejected");
+      broken = false;
+      const beforeGrant = s.calls.filter(c => c.method === "PATCH").length;
+      await s.api(first + "/play-end", "POST");
+      const result = [];
+      for await (const r of records(queued)) result.push(r);
+      expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 9600 });
+      expect(beforeGrant).toBe(0);
+      expect(s.calls.filter(c => c.text === text).map(c => c.priority)).toEqual(["prefetch", "interactive"]);
+    };
+    if (reason === "expired") await shortStallWindow(exercise);
+    else await exercise();
+  } finally { await s.stop(); }
+});

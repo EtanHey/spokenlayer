@@ -432,6 +432,11 @@ export function createLiveServer(options: {
               disconnect();
               controller.close();
             };
+            const reportFailure = () => {
+              emit("error", { id: match[1], message: "Synthesis failed" }, job.pieces.length + 1);
+              // Buffered PCM can still be playing after synthesis or the audio socket fails.
+              if (!job.pcm || !keepOpen || job.phase === "ended") finish();
+            };
             onJobAbort = () => {
               emit("cancelled", { id: match[1] }, job.pieces.length + 1);
               finish();
@@ -454,7 +459,7 @@ export function createLiveServer(options: {
                   continue;
                 }
                 if (result.kind === "failed") {
-                  emit("error", { id: match[1], message: "Synthesis failed" }, job.pieces.length + 1); finish(); return;
+                  reportFailure(); return;
                 }
                 emit("piece-ready", { id: match[1], ...piece.plan, durationSeconds: result.value.durationSeconds,
                   synthesisMs: result.value.synthesisMs, cached: result.value.cached }, piece.plan.index + 1);
@@ -463,7 +468,7 @@ export function createLiveServer(options: {
                 const result = await job.pieces.at(-1)!.result.promise;
                 if (closed) return;
                 if (result.kind === "failed") {
-                  emit("error", { id: match[1], message: "Synthesis failed" }, job.pieces.length + 1); finish(); return;
+                  reportFailure(); return;
                 }
               }
               emit("done", { id: match[1], pieces: job.pieces.length }, job.pieces.length + 1);

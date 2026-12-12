@@ -3,6 +3,7 @@ import type { planLiveSpeech } from "../plan/live.js";
 
 export const PCM_FORMAT = "pcm-ndjson-v1";
 export const JOB_AUDIO_LIMIT = 32 * 1024 * 1024;
+const MAX_RECORD_SAMPLES = 4800; // 200 ms at 24 kHz.
 const FADE_SAMPLES = 720; // 30 ms at the negotiated 24 kHz.
 type Piece = ReturnType<typeof planLiveSpeech>[number];
 export interface PcmSource {
@@ -21,8 +22,8 @@ export function clonePcmSource(config: { daemonUrl: string; authToken: string; r
 function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
   let output!: ReadableStreamDefaultController<Int16Array>;
   let space: ReturnType<typeof Promise.withResolvers<void>> | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const unblock = () => { clearTimeout(timer); space?.resolve(); space = undefined; };
+  // Backpressure lasts until pull or cancellation. The job owns the playback ceiling.
+  const unblock = () => { space?.resolve(); space = undefined; };
   const frames = new ReadableStream<Int16Array>({
     start(controller) { output = controller; },
     pull: unblock,
@@ -35,18 +36,19 @@ function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
     output.enqueue(pcm);
     if ((output.desiredSize ?? 0) > 0) return;
     space = Promise.withResolvers<void>();
-    timer = setTimeout(() => space?.reject(new Error("PCM consumer stalled")), 30_000);
     return space.promise;
   }, admitted.resolve, controller.signal);
   let terminal: CloneEnd | undefined;
+  let failed = false;
   const done = handle.done.then(end => {
     terminal = end;
     output.close();
     return end;
-  }, error => { output.error(error); throw error; }).finally(unblock);
+  }, error => { failed = true; output.error(error); throw error; }).finally(unblock);
   // Both lookahead and a prefetch can finish before their consumer opens the stream.
   void done.catch(() => {});
   return { text, frames, done, started,
+    unavailable: () => failed || !!cancelling || terminal?.status === "cancelled" || terminal?.status === "error",
     cancel() {
       if (cancelling) return cancelling;
       output.error(new Error("PCM attempt cancelled"));
@@ -55,10 +57,12 @@ function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
     },
     async promote() {
       await Promise.race([admitted.promise, done]);
-      if (cancelling) throw new Error("PCM attempt cancelled");
+      if (cancelling || failed) throw new Error("Unavailable PCM prefetch");
       if (!terminal) {
-        try { await handle.promote(); return false; }
-        catch (error) {
+        try {
+          await handle.promote();
+          if (!terminal && !failed && !cancelling) return false;
+        } catch (error) {
           // A full staging buffer cannot reach its end until consumed. A remote 409 alone cannot certify a hit.
           if (!(error instanceof CloneStreamError && error.status === 409 && terminal)) throw error;
         }
@@ -77,8 +81,16 @@ export function createPcmPrefetch() {
     if (!staged) return;
     const entry = staged;
     staged = undefined;
+    // A matching queued job inherits the original expiry until it owns playback.
+    if (entry.owner === owner && entry.attempt.text === text) {
+      const { attempt, expiry } = entry;
+      return {
+        ...attempt,
+        promote() { clearTimeout(expiry); return attempt.promote(); },
+        cancel() { clearTimeout(expiry); return attempt.cancel(); },
+      };
+    }
     clearTimeout(entry.expiry);
-    if (entry.owner === owner && entry.attempt.text === text) return entry.attempt;
     const discard = entry.attempt.cancel().catch(() => {});
     discards.add(discard);
     void discard.finally(() => discards.delete(discard));
@@ -89,7 +101,10 @@ export function createPcmPrefetch() {
       take();
       const attempt = startPiece(source, text, "prefetch");
       const discard = () => { if (staged?.attempt === attempt) take(); };
-      staged = { owner, attempt, expiry: setTimeout(discard, 30_000) };
+      staged = { owner, attempt, expiry: setTimeout(() => {
+        if (staged?.attempt === attempt) take();
+        else void attempt.cancel().catch(() => {});
+      }, 30_000) };
       void attempt.done.then(end => { if (end.status !== "ok" || !end.total_samples) discard(); }, discard);
     },
   };
@@ -108,13 +123,15 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
   let cursor = 0;
   let cached = false;
   if (prefetch) owned.add(prefetch);
-  const opening = prefetch?.promote().then(hit => {
-    cached = hit;
-    return prefetch;
-  }, async () => {
-    await prefetch.cancel().catch(() => {});
-    owned.delete(prefetch);
-    return undefined;
+  const opening = slot.then(async granted => {
+    if (!prefetch || !granted || fenced) return;
+    try {
+      cached = await prefetch.promote();
+      return prefetch;
+    } catch {
+      await prefetch.cancel().catch(() => {});
+      owned.delete(prefetch);
+    }
   });
   let stopResponse: (() => void) | undefined;
   let deletion: Promise<void> | undefined;
@@ -124,7 +141,10 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
     stopResponse?.();
     const deletes = [...owned].map(attempt => attempt.cancel());
     owned.clear();
-    deletion = Promise.all(deletes).then(() => {});
+    deletion = Promise.allSettled(deletes).then(results => {
+      const failed = results.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    });
     void deletion.catch(() => {});
     return deletion;
   }
@@ -135,17 +155,27 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
     return attempt;
   }
   async function* records() {
-    const audio = (index: number, bytes: Buffer) => {
+    function* audio(index: number, bytes: Buffer) {
       const samples = bytes.length / 2;
       if ((cursor + samples) * 2 > JOB_AUDIO_LIMIT) throw new Error("Speech audio limit");
-      return { type: "audio", index, samples, pcm: bytes.toString("base64") };
-    };
+      for (let offset = 0; offset < bytes.length; offset += MAX_RECORD_SAMPLES * 2) {
+        const chunk = bytes.subarray(offset, offset + MAX_RECORD_SAMPLES * 2);
+        yield { type: "audio", index, samples: chunk.length / 2, pcm: chunk.toString("base64") };
+      }
+    }
     if (!await slot || fenced) return;
     try {
       let next = await opening;
       for (const piece of pieces) {
         if (fenced) return;
         const index = piece.index;
+        // A speculative request can time out while the preceding piece is paused.
+        // Restart only before any of its samples have been exposed.
+        if (next?.unavailable()) {
+          await next.cancel().catch(() => {});
+          owned.delete(next);
+          next = undefined;
+        }
         let attempt: Attempt = next ?? start(index);
         next = undefined;
         const begin = cursor;
@@ -161,7 +191,7 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
             const buffered = tail.length ? Buffer.concat([tail, current]) : current;
             const split = Math.max(0, buffered.length - FADE_SAMPLES * 2);
             tail = buffered.subarray(split);
-            if (split) yield audio(index, buffered.subarray(0, split));
+            if (split) yield* audio(index, buffered.subarray(0, split));
           }
           const end = await attempt.done;
           if (fenced) return;
@@ -175,7 +205,7 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
               tail.writeInt16LE(Math.round(tail.readInt16LE(i * 2) * (samples - 1 - i) / Math.max(1, samples - 1)), i * 2);
             }
           }
-          if (tail.length) yield audio(index, tail);
+          if (tail.length) yield* audio(index, tail);
           if (end.status === "ok") break;
           const detail = { index, reason: "runaway_cut", cause: end.reason, cut_at_sample: cursor,
             excerpt: piece.text.replace(/\s+/g, " ").slice(0, 120) };
@@ -187,8 +217,8 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
             if (next) {
               const stale = next;
               next = undefined;
-              owned.delete(stale);
               await stale.cancel().catch(() => {});
+              owned.delete(stale);
             }
             attempt = start(index);
           } else {
