@@ -72,6 +72,7 @@ interface StreamOptions {
   authToken: string;
   body: object;
   priority?: ClonePriority;
+  onStart?: () => void;
   onAudio: (frame: CloneAudio) => void | Promise<void>;
   signal?: AbortSignal;
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
@@ -139,6 +140,7 @@ export function startCloneStream(options: StreamOptions) {
     controller.signal.throwIfAborted();
     const now = clock.now();
     if (now > Math.min(frameDeadline, audioDeadline)) throw timeout();
+    requireFrame(line.length <= 128 * 1024, "Oversized NDJSON frame");
     let frame: unknown;
     try { frame = JSON.parse(line); }
     catch { throw new CloneStreamError("protocol", "Invalid NDJSON"); }
@@ -152,6 +154,7 @@ export function startCloneStream(options: StreamOptions) {
         && integer(frame.queue_position), "Invalid start frame");
       // The original v1 stub only signals its initial state via queue_position.
       setState(frame.state === undefined ? (frame.queue_position ? "queued" : "generating") : frame.state, now);
+      options.onStart?.();
     } else if (frame.type === "state") {
       requireFrame(nextSeq === 0 && (frame.queue_position === undefined || integer(frame.queue_position)), "Invalid state frame");
       setState(frame.state, now);
@@ -219,6 +222,7 @@ export function startCloneStream(options: StreamOptions) {
           if (chunk.done) break;
           const lines = (pending + decoder.decode(chunk.value, { stream: true })).split("\n");
           pending = lines.pop()!;
+          requireFrame(pending.length <= 128 * 1024, "Oversized NDJSON frame");
           for (const line of lines) await accept(line);
           // The daemon may hold the connection open after `end`; the request is complete.
           if (end) {

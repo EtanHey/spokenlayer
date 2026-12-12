@@ -42,7 +42,7 @@ Usage:
   spokenlayer list-jobs
   spokenlayer watch <job-id>
   spokenlayer migrate-data [--dry-run] [--json]
-  spokenlayer live [--port 8890] [--profile <name>] [--allow-origin <origin>] [--policy whole|breathing|short-first|buffered] [--later-seconds 13.5] [--no-split-under-seconds 12] [--first-words 8] [--max-words 24] [--min-words 3] [--audio-format mp3|wav] [--no-cache]
+  spokenlayer live [--port 8890] [--profile <name>] [--allow-origin <origin>] [--policy whole|breathing|short-first|buffered] [--later-seconds 13.5] [--no-split-under-seconds 12] [--first-words 8] [--max-words 24] [--min-words 3] [--audio-format mp3|wav] [--pause-release-ms 60000] [--no-cache]
   spokenlayer live-bench [--corpus <file>] [--url http://127.0.0.1:8890] [--out <dir>] [--label <name>] [--warmup] [--audio-dir <dir>]
 
 All persistent state is under SPOKENLAYER_DATA_DIR or ~/.spokenlayer. While ~/.spokenlayer is absent,
@@ -286,6 +286,7 @@ export async function main() {
     case "live": {
       const { resolveLiveConfig } = await import("./live/config.js");
       const { createLiveSynthesizer } = await import("./pipelines/live-speech.js");
+      const { clonePcmSource } = await import("./live/pcm-read.js");
       const { createLiveServer } = await import("./live/server.js");
       const port = Number(flagValue(args, "--port") ?? 8890);
       const firstWords = Number(flagValue(args, "--first-words") ?? 8);
@@ -305,6 +306,10 @@ export async function main() {
       if (audioFormat !== "wav" && audioFormat !== "mp3") throw new Error("--audio-format must be wav or mp3");
       if (!Number.isFinite(laterSeconds) || laterSeconds < 8 || laterSeconds > 90) throw new Error("--later-seconds must be 8..90");
       if (!Number.isFinite(noSplitUnderSeconds) || noSplitUnderSeconds < 0 || noSplitUnderSeconds > 60) throw new Error("--no-split-under-seconds must be 0..60");
+      const pauseReleaseMs = Number(flagValue(args, "--pause-release-ms") ?? 60_000);
+      if (!Number.isInteger(pauseReleaseMs) || pauseReleaseMs < 45_000 || pauseReleaseMs > 2_147_483_647) {
+        throw new Error("Invalid PCM pause release interval");
+      }
       const config = await resolveLiveConfig(flagValue(args, "--profile"));
       const cache = !hasFlag(args, "--no-cache");
       const synthesis = createLiveSynthesizer(config, cache, audioFormat);
@@ -312,7 +317,7 @@ export async function main() {
         : arg.startsWith("--allow-origin=") ? [arg.slice("--allow-origin=".length)] : []);
       const origins = originFlags.length ? originFlags : readEnv("LIVE_ORIGINS")?.split(",").map(origin => origin.trim());
       const live = createLiveServer({ port, profile: config.profile, origins, plan: { ...config.params, policy, firstWords, maxWords, minWords, laterSeconds, noSplitUnderSeconds },
-        synthesize: synthesis.render, cached: cache ? synthesis.cached : undefined,
+        pcm: { ...clonePcmSource(config), pauseReleaseMs }, synthesize: synthesis.render, cached: cache ? synthesis.cached : undefined,
         warmup: synthesis.warmup, health: synthesis.health });
       process.stdout.write(JSON.stringify({ url: `http://127.0.0.1:${live.server.port}`, profile: config.profile, policy, firstWords, maxWords, minWords, laterSeconds, noSplitUnderSeconds, audioFormat }) + "\n");
       const stopped = Promise.withResolvers<void>();

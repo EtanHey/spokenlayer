@@ -70,6 +70,8 @@ export interface StubOptions {
   token?: string | null;
   /** Multiplier on every pacing delay; 1 is real time, 0.02 is 50× faster. */
   pace?: number;
+  /** Set false to reproduce the original silent queue. */
+  queueHeartbeats?: boolean;
   /** Max undelivered audio frames queued per request (bounded queue). */
   outboundFrames?: number;
   tombstoneMs?: number;
@@ -585,12 +587,19 @@ export function startCloneStreamStub(options: StubOptions = {}): StubHandle {
 
   const port = server.port;
   if (port === undefined) throw new Error("stub server has no port");
+  // A promotion can reorder the queue between beats. Only queued jobs receive state frames.
+  const heartbeat = options.queueHeartbeats === false ? undefined : setInterval(() => {
+    ordered().forEach((job, index) => job.out.pushControl(JSON.stringify({
+      type: "state", request_id: job.id, state: "queued", queue_position: index + 1,
+    })));
+  }, Math.min(2000, 2000 * pace));
   return {
     url: `http://${STUB_HOSTNAME}:${port}`,
     port,
     events,
     async stop() {
       stopping = true;
+      clearInterval(heartbeat);
       for (const job of [...queue]) finish(job, endFields("cancelled", 0, { reason: "engine_stopped" }));
       queue.length = 0;
       if (running) requestStop(running, "engine_stopped");
@@ -607,6 +616,7 @@ Usage: bun scripts/clone-stream-stub.ts [--port N] [--token-file PATH | --token 
   --token-file PATH require "Authorization: Bearer <contents of PATH>" (never printed)
   --token VALUE     same, from the flag (visible in the process list; prefer --token-file)
   --pace X          delay multiplier (1 = real time, default)
+  --no-queue-heartbeats  reproduce the original silent queue
 
 Stream-only: POST /synthesize needs stream:true (otherwise 501). Endpoints: POST /synthesize,
 DELETE /synthesize/{request_id}, PATCH /synthesize/{request_id} {"priority":"interactive"}, GET /health.
@@ -642,6 +652,7 @@ function parseArgs(argv: string[]): StubOptions & { help?: boolean } {
         break;
       }
       case "--pace": options.pace = Number(value()); break;
+      case "--no-queue-heartbeats": options.queueHeartbeats = false; break;
       default: throw new Error(`unknown argument ${flag}`);
     }
   }
