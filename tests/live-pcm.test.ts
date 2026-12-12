@@ -770,3 +770,54 @@ test("a release racing the last frame of a complete piece plays it once", async 
     expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 263_104 + 960 });
   } finally { released.resolve(); await read.fence(); }
 });
+
+test("a kept piece discards the lookahead its release cancelled, so the next piece keeps its retry", async () => {
+  const released = Promise.withResolvers<void>();
+  const starts: string[] = [];
+  const pieces = ["First.", "Second."].map((text, index) => ({ index, text, padAfterSeconds: 0 }));
+  const read = createPcmRead({
+    pauseReleaseMs: 60,
+    start(text, _priority, onAudio, onStart) {
+      const attempt = starts.filter(t => t === text).length;
+      starts.push(text);
+      onStart();
+      const cancelled = Promise.withResolvers<void>();
+      const done = (async () => {
+        if (text === "First.") {
+          await onAudio({ seq: 0, sampleOffset: 0, pcm: new Int16Array(960) });
+          await onAudio({ seq: 1, sampleOffset: 960, pcm: new Int16Array(262_144).fill(1000) });
+          return { status: "ok" as const, total_samples: 263_104, duration_ms: 10_963 };
+        }
+        // The first Second. request is the lookahead the release cancels.
+        if (attempt === 0) {
+          await cancelled.promise;
+          return { status: "cancelled" as const, reason: "client", total_samples: 0, duration_ms: 0 };
+        }
+        await onAudio({ seq: 0, sampleOffset: 0, pcm: new Int16Array(960) });
+        return { status: attempt === 1 ? "runaway_cut" as const : "ok" as const, total_samples: 960, duration_ms: 40 };
+      })();
+      return { requestId: crypto.randomUUID(), done, async cancel() {
+        cancelled.resolve();
+        if (text === "First.") released.resolve();
+      }, async promote() {} };
+    },
+  }, pieces, Promise.resolve(true), () => {}, () => {});
+  try {
+    const reader = read.open(() => {}, () => {})!.getReader();
+    const result = [];
+    let paused = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const r = JSON.parse(new TextDecoder().decode(value));
+      result.push(r);
+      if (r.type === "audio" && !paused) {
+        paused = true;
+        await released.promise;
+      }
+    }
+    expect(starts).toEqual(["First.", "Second.", "Second.", "Second."]);
+    expect(result.filter(r => r.type === "retry" || r.type === "skip").map(r => [r.type, r.index])).toEqual([["retry", 1]]);
+    expect(result.filter(r => r.type === "piece-end").map(r => r.status)).toEqual(["ok", "ok"]);
+  } finally { released.resolve(); await read.fence(); }
+});
