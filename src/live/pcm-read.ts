@@ -10,6 +10,8 @@ export interface PcmSource {
   start(text: string, priority: ClonePriority, onAudio: (audio: CloneAudio) => void | Promise<void>,
     onStart: () => void, signal: AbortSignal): ReturnType<typeof startCloneStream>;
   lookahead?: boolean;
+  /** Release a blocked upstream attempt after this long without a pull. */
+  pauseReleaseMs?: number;
 }
 export function clonePcmSource(config: { daemonUrl: string; authToken: string; referenceClip: string; referenceText: string; model?: string }): PcmSource {
   return { start: (text, priority, onAudio, onStart, signal) => startCloneStream({
@@ -22,38 +24,64 @@ export function clonePcmSource(config: { daemonUrl: string; authToken: string; r
 function startPiece(source: PcmSource, text: string, priority: ClonePriority) {
   let output!: ReadableStreamDefaultController<Int16Array>;
   let space: ReturnType<typeof Promise.withResolvers<void>> | undefined;
-  // Backpressure lasts until pull or cancellation. The job owns the playback ceiling.
-  const unblock = () => { space?.resolve(); space = undefined; };
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  let released = false;
+  let onRelease: (() => void) | undefined;
+  const unblock = () => {
+    clearTimeout(releaseTimer);
+    space?.resolve();
+    space = undefined;
+  };
   const frames = new ReadableStream<Int16Array>({
     start(controller) { output = controller; },
     pull: unblock,
   }, { highWaterMark: 512 * 1024, size: frame => frame!.byteLength });
   const controller = new AbortController();
   let cancelling: Promise<void> | undefined;
+  function stopUpstream() {
+    return cancelling ??= handle.cancel().finally(() => controller.abort());
+  }
   const admitted = Promise.withResolvers<void>();
   const started = performance.now();
   const handle = source.start(text, priority, ({ pcm }) => {
     output.enqueue(pcm);
     if ((output.desiredSize ?? 0) > 0) return;
     space = Promise.withResolvers<void>();
+    releaseTimer = setTimeout(() => {
+      // Keep the local queue intact. Stop owns this same DELETE until it settles.
+      released = true;
+      onRelease?.();
+      void stopUpstream().catch(() => {});
+      unblock();
+    }, source.pauseReleaseMs ?? 60_000);
     return space.promise;
   }, admitted.resolve, controller.signal);
   let terminal: CloneEnd | undefined;
   let failed = false;
-  const done = handle.done.then(end => {
-    terminal = end;
+  const done = handle.done.catch(error => {
+    // DELETE may end the POST with a cancelled frame or a disconnect.
+    if (!released) throw error;
+    return undefined;
+  }).then(async end => {
+    if (released) await cancelling?.catch(() => {});
     output.close();
+    if (released || !end) return { status: "pause_release" as const };
+    terminal = end;
     return end;
   }, error => { failed = true; output.error(error); throw error; }).finally(unblock);
   // Both lookahead and a prefetch can finish before their consumer opens the stream.
   void done.catch(() => {});
   return { text, frames, done, started,
-    unavailable: () => failed || !!cancelling || terminal?.status === "cancelled" || terminal?.status === "error",
+    unavailable: () => failed || (!!cancelling && !released) || terminal?.status === "cancelled" ||
+      terminal?.status === "error" || (terminal?.status === "ok" && !terminal.total_samples),
+    canKeep: () => terminal?.status === "ok" || released,
+    released: () => released,
+    onRelease(callback: () => void) { onRelease = callback; },
     cancel() {
       if (cancelling) return cancelling;
       output.error(new Error("PCM attempt cancelled"));
       unblock();
-      return cancelling = handle.cancel().finally(() => controller.abort());
+      return stopUpstream();
     },
     async promote() {
       await Promise.race([admitted.promise, done]);
@@ -112,7 +140,7 @@ export function createPcmPrefetch() {
 
 export type PcmPieceResult =
   | { kind: "streamed"; value: { durationSeconds: number; synthesisMs: number; cached: boolean } }
-  | { kind: "skipped"; reason: "runaway_cut"; attempts: number }
+  | { kind: "skipped"; reason: "runaway_cut" | "pause_release"; attempts: number }
   | { kind: "failed"; reason: "synthesis" };
 
 export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<boolean>,
@@ -166,16 +194,19 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
     if (!await slot || fenced) return;
     try {
       let next = await opening;
+      // A queued lookahead would run before the replacement and could block it
+      // with a full buffer. Keep only work that no longer needs the worker.
+      async function discardPendingLookahead() {
+        if (!next || next.canKeep()) return;
+        const stale = next;
+        next = undefined;
+        await stale.cancel().catch(() => {});
+        owned.delete(stale);
+      }
       for (const piece of pieces) {
         if (fenced) return;
         const index = piece.index;
-        // A speculative request can time out while the preceding piece is paused.
-        // Restart only before any of its samples have been exposed.
-        if (next?.unavailable()) {
-          await next.cancel().catch(() => {});
-          owned.delete(next);
-          next = undefined;
-        }
+        const speculative = !!next;
         let attempt: Attempt = next ?? start(index);
         next = undefined;
         const begin = cursor;
@@ -183,22 +214,40 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
         const started = attempt.started;
         let skipped = false;
         for (let pass = 0; pass < 2; pass++) {
+          attempt.onRelease(() => {
+            // Don't hand the freed worker straight to this paused read's queued lookahead.
+            if (next && !next.canKeep()) void next.cancel().catch(() => {});
+          });
           let tail: Buffer = Buffer.alloc(0);
-          for await (const pcm of attempt.frames) {
+          let end: Awaited<Attempt["done"]>;
+          try {
+            if (attempt.unavailable()) throw new Error("Unavailable PCM attempt");
+            for await (const pcm of attempt.frames) {
+              if (fenced) return;
+              if (!next && !attempt.released() && source.lookahead !== false && index + 1 < pieces.length) next = start(index + 1);
+              const current = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+              const buffered = tail.length ? Buffer.concat([tail, current]) : current;
+              const split = Math.max(0, buffered.length - FADE_SAMPLES * 2);
+              tail = buffered.subarray(split);
+              if (split) yield* audio(index, buffered.subarray(0, split));
+            }
+            end = await attempt.done;
             if (fenced) return;
-            if (!next && source.lookahead !== false && index + 1 < pieces.length) next = start(index + 1);
-            const current = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-            const buffered = tail.length ? Buffer.concat([tail, current]) : current;
-            const split = Math.max(0, buffered.length - FADE_SAMPLES * 2);
-            tail = buffered.subarray(split);
-            if (split) yield* audio(index, buffered.subarray(0, split));
+            if (end.status !== "pause_release" && end.status !== "runaway_cut" && !(end.status === "ok" && end.total_samples)) {
+              throw new Error("Incomplete PCM piece");
+            }
+          } catch (error) {
+            // An unexposed speculative failure spends the same restart as a cut, but
+            // there is nothing to repeat. Keep the single piece-start already sent.
+            if (fenced) return;
+            if (!speculative || pass !== 0 || cursor !== begin || !attempt.unavailable()) throw error;
+            await attempt.cancel().catch(() => {});
+            owned.delete(attempt);
+            await discardPendingLookahead();
+            attempt = start(index);
+            continue;
           }
-          const end = await attempt.done;
-          if (fenced) return;
           owned.delete(attempt);
-          if (end.status !== "runaway_cut" && !(end.status === "ok" && end.total_samples)) {
-            throw new Error("Incomplete PCM piece");
-          }
           if (end.status === "runaway_cut") {
             const samples = tail.length / 2;
             for (let i = 0; i < samples; i++) {
@@ -207,23 +256,20 @@ export function createPcmRead(source: PcmSource, pieces: Piece[], slot: Promise<
           }
           if (tail.length) yield* audio(index, tail);
           if (end.status === "ok") break;
-          const detail = { index, reason: "runaway_cut", cause: end.reason, cut_at_sample: cursor,
+          const reason = end.status === "pause_release" ? "pause_release" : "runaway_cut";
+          const detail = { index, reason, cause: end.status === "runaway_cut" ? end.reason : undefined, cut_at_sample: cursor,
             excerpt: piece.text.replace(/\s+/g, " ").slice(0, 120) };
           if (pass === 0) {
             // The v1 daemon supplies no aligned words. Disclose the repeated fragment before replay.
             yield { type: "retry", ...detail, restart_utf16: 0, repeated_from_piece_start: true };
-            // The daemon serves interactive requests FIFO: a queued lookahead would run before the retry
-            // and could fill its staging buffer, stalling both. Re-request it after the retry starts.
-            if (next) {
-              const stale = next;
-              next = undefined;
-              await stale.cancel().catch(() => {});
-              owned.delete(stale);
-            }
+            await discardPendingLookahead();
             attempt = start(index);
           } else {
+            // A release also cancelled the pending lookahead. Discard it here so
+            // that intentional cancellation doesn't spend the next piece's restart.
+            if (end.status === "pause_release") await discardPendingLookahead();
             skipped = true;
-            settle(index, { kind: "skipped", reason: "runaway_cut", attempts: 2 });
+            settle(index, { kind: "skipped", reason, attempts: 2 });
             yield { type: "skip", ...detail };
           }
         }

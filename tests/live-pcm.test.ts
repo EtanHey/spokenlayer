@@ -4,16 +4,16 @@ import { once } from "node:events";
 import { clonePcmSource, createPcmRead } from "../src/live/pcm-read";
 import { createLiveServer } from "../src/live/server";
 import { startCloneStream } from "../src/backends/clone-stream-client";
-import type { StubScenario } from "./fixtures/voicelayer-stream/scripts/clone-stream-stub";
+import { stubSignal, type StubScenario } from "./fixtures/voicelayer-stream/scripts/clone-stream-stub";
 
 async function stopChild(child: ReturnType<typeof Bun.spawn>) {
   child.kill();
   const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
   try { await child.exited; } finally { clearTimeout(timer); }
 }
-async function launchStub(pace: number) {
+async function launchStub(pace: number, queueHeartbeats = true) {
   const proc = Bun.spawn([process.execPath, import.meta.dir + "/fixtures/voicelayer-stream/scripts/clone-stream-stub.ts",
-    "--port", "0", "--pace", String(pace)], { stdout: "pipe", stderr: "ignore" });
+    "--port", "0", "--pace", String(pace), ...(queueHeartbeats ? [] : ["--no-queue-heartbeats"])], { stdout: "pipe", stderr: "ignore" });
   const reader = proc.stdout.getReader();
   const timer = setTimeout(() => void reader.cancel(), 3000);
   try {
@@ -395,14 +395,14 @@ async function shortStallWindow(run: () => Promise<void>) {
 }
 
 test.each([false, true])("a paused read resumes past the stall window with every piece intact, queued timeout %s", async timeout => {
-  const fast = await launchStub(0.05);
+  const fast = await launchStub(0.05, !timeout);
   const blocked = Promise.withResolvers<void>();
   const source = clonePcmSource({ daemonUrl: fast.url, authToken: "fixture", referenceClip: "unused", referenceText: "unused" });
   let nextRequests = 0;
   const pieces = ["word ".repeat(60).trim(), "Next."].map((text, index) => ({ index, text, padAfterSeconds: 0 }));
   const read = createPcmRead({
     start(text, priority, onAudio, onStart, signal) {
-      // The pinned stub has no queued heartbeats. Expire only the speculative request.
+      // Exercise the legacy silent queue by expiring only the speculative request.
       if (text === "Next." && ++nextRequests === 1 && timeout) {
         return startCloneStream({ daemonUrl: fast.url, authToken: "fixture", body: { text }, priority, onAudio, onStart, signal,
           clock: { now: () => performance.now(), schedule(callback, ms) {
@@ -538,3 +538,188 @@ test.each(["failed", "expired"])("a queued %s prefetch stays speculative and res
     else await exercise();
   } finally { await s.stop(); }
 });
+
+test("queue heartbeats keep one lookahead alive behind six seconds of speech", async () => {
+  const s = service();
+  try {
+    const path = await s.create("word ".repeat(14) + "last. Next.");
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 16 * 9600 });
+    expect(s.calls.map(c => c.method)).toEqual(["POST", "POST"]);
+    expect((await s.completions[1]).stages!.queue_ms).toBeGreaterThan(5000);
+  } finally { await s.stop(); }
+}, 12_000);
+
+test("queue heartbeats keep a prefetch promotable behind another client's long read", async () => {
+  const s = service();
+  const admitted = Promise.withResolvers<void>();
+  const blocker = startCloneStream({ daemonUrl: stub.url, authToken: "fixture", body: { text: "hold ".repeat(20) },
+    onStart: admitted.resolve, onAudio() {} });
+  try {
+    await admitted.promise;
+    const text = "Selected.";
+    await s.api("prefetch", "POST", "desktop", { text, format: "plain", playbackFormat });
+    await Bun.sleep(5500);
+    const path = await s.create(text);
+    const result = [];
+    for await (const r of records(await s.api(path + "/stream"))) result.push(r);
+    expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 9600 });
+    expect(s.calls.map(c => c.method)).toEqual(["POST", "PATCH"]);
+    expect(s.calls[1].id).toBe(s.calls[0].id);
+    expect(await s.patched).toMatchObject({ state: "queued", priority: "interactive" });
+    expect((await s.completions[0]).stages!.queue_ms).toBeGreaterThan(5000);
+  } finally { await blocker.cancel(); await blocker.done; await s.stop(); }
+}, 14_000);
+
+test.each([false, true])("pause release drains staged PCM before retry or skip, prior runaway %s", async runaway => {
+  const fast = await launchStub(0.03);
+  const blocked = Promise.withResolvers<number>();
+  const deletes: string[] = [], starts: string[] = [];
+  const text = "word ".repeat(60).trim();
+  const target = runaway ? 2 : 1;
+  const read = createPcmRead({
+    pauseReleaseMs: 60,
+    start(text, priority, onAudio, onStart, signal) {
+      const pass = starts.length + 1;
+      const handle = startCloneStream({
+        daemonUrl: fast.url, authToken: "fixture", body: { text }, priority, onStart, signal,
+        onAudio(frame) {
+          const drain = onAudio(frame);
+          if (drain && pass === target) blocked.resolve(frame.sampleOffset + frame.pcm.length);
+          return drain;
+        },
+        fetchImpl(url, init) {
+          if (init.method === "DELETE") deletes.push(url.split("/").pop()!);
+          const headers = new Headers(init.headers);
+          if (runaway && pass === 1) headers.set("X-Stub-Scenario", "runaway");
+          return fetch(url, { ...init, headers });
+        },
+      });
+      starts.push(handle.requestId);
+      return handle;
+    },
+  }, [{ index: 0, text, padAfterSeconds: 0 }], Promise.resolve(true), () => {}, () => {});
+  try {
+    const reader = read.open(() => {}, () => {})!.getReader();
+    const notices = [];
+    let begin = 0, cursor = 0, samples = 0;
+    const chunks: Buffer[] = [];
+    for (;;) {
+      const r = JSON.parse(new TextDecoder().decode((await reader.read()).value));
+      expect(r.sample_offset).toBe(cursor);
+      if (r.type === "audio") {
+        cursor += r.samples;
+        if (notices.length !== target - 1) continue;
+        chunks.push(Buffer.from(r.pcm, "base64"));
+        if (!samples) {
+          samples = await blocked.promise;
+          await Bun.sleep(150);
+          expect(deletes).toEqual([starts[target - 1]]);
+          expect(starts).toHaveLength(target);
+        }
+      } else if (r.type === "retry" || r.type === "skip") {
+        if (r.reason === "runaway_cut") begin = cursor;
+        else {
+          expect(starts).toHaveLength(target);
+          expect(r).toMatchObject({ reason: "pause_release", cut_at_sample: begin + samples, index: 0 });
+        }
+        notices.push(r);
+      } else if (r.type === "piece-end") {
+        expect(r.status).toBe(runaway ? "skipped" : "ok");
+      } else if (r.type === "read-end") {
+        expect(r.status).toBe("ok");
+        break;
+      }
+    }
+    expect(Buffer.concat(chunks).equals(Buffer.from(stubSignal(0, samples).buffer))).toBe(true);
+    expect(notices.map(r => r.type)).toEqual(runaway ? ["retry", "skip"] : ["retry"]);
+    expect(notices[0]).toMatchObject({ restart_utf16: 0, repeated_from_piece_start: true });
+    expect(starts).toHaveLength(2);
+    expect(cursor).toBe(begin + samples + (runaway ? 0 : 60 * 9600));
+  } finally { await read.fence(); await fast.stop(); }
+});
+
+test("a pause releases a full lookahead and leaves the completed opening intact", async () => {
+  const fast = await launchStub(0.02);
+  const full = Promise.withResolvers<number>();
+  const source = clonePcmSource({ daemonUrl: fast.url, authToken: "fixture", referenceClip: "unused", referenceText: "unused" });
+  const pieces = ["First.", "word ".repeat(60).trim()].map((text, index) => ({ index, text, padAfterSeconds: 0 }));
+  const starts: string[] = [];
+  const read = createPcmRead({
+    pauseReleaseMs: 60,
+    start(text, priority, onAudio, onStart, signal) {
+      starts.push(text);
+      return source.start(text, priority, frame => {
+        const drain = onAudio(frame);
+        if (drain) full.resolve(frame.sampleOffset + frame.pcm.length);
+        return drain;
+      }, onStart, signal);
+    },
+  }, pieces, Promise.resolve(true), () => {}, () => {});
+  try {
+    const reader = read.open(() => {}, () => {})!.getReader();
+    const result = [];
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const r = JSON.parse(new TextDecoder().decode(value));
+      result.push(r);
+      if (r.type === "audio" && r.index === 0 && r.sample_offset === 0) {
+        await full.promise;
+        await Bun.sleep(150);
+      }
+    }
+    expect(starts).toEqual([pieces[0].text, pieces[1].text, pieces[1].text]);
+    expect(result.filter(r => r.type === "retry")).toEqual([expect.objectContaining({
+      index: 1, reason: "pause_release", cut_at_sample: 9600 + await full.promise,
+    })]);
+    expect(result.at(-1)).toMatchObject({ status: "ok", sample_offset: 61 * 9600 + await full.promise });
+  } finally { await read.fence(); await fast.stop(); }
+});
+
+test.each(["rejected", "cancelled", "error", "then runaway"])(
+  "an unexposed lookahead failing after piece-start restarts once: %s", async failure => {
+    const fail = Promise.withResolvers<void>();
+    const starts: string[] = [];
+    const pieces = ["First.", "Second.", "Third."].map((text, index) => ({ index, text, padAfterSeconds: 0 }));
+    const read = createPcmRead({
+      start(text, _priority, onAudio, onStart) {
+        const firstLookahead = text === "Second." && !starts.includes(text);
+        starts.push(text);
+        onStart();
+        const done = (async () => {
+          if (firstLookahead) {
+            await fail.promise;
+            if (failure === "rejected" || failure === "then runaway") throw new Error("first frame timeout");
+            return { status: failure as "cancelled" | "error", total_samples: 0, duration_ms: 0 };
+          }
+          await onAudio({ seq: 0, sampleOffset: 0, pcm: new Int16Array(960) });
+          const cut = text === "Second." && failure === "then runaway";
+          return { status: cut ? "runaway_cut" as const : "ok" as const, total_samples: 960, duration_ms: 40 };
+        })();
+        return { requestId: crypto.randomUUID(), done, async cancel() {}, async promote() {} };
+      },
+    }, pieces, Promise.resolve(true), () => {}, () => {});
+    try {
+      const reader = read.open(() => {}, () => {})!.getReader();
+      const result = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const r = JSON.parse(new TextDecoder().decode(value));
+        result.push(r);
+        if (r.type === "piece-start" && r.index === 1) {
+          expect(starts).toEqual(["First.", "Second."]);
+          fail.resolve();
+        }
+      }
+      expect(result.at(-1)).toMatchObject({ type: "read-end", status: "ok", sample_offset: 2880 });
+      expect(result.filter(r => r.type === "piece-start").map(r => r.index)).toEqual([0, 1, 2]);
+      expect(result.filter(r => r.type === "piece-end").map(r => r.status))
+        .toEqual(["ok", failure === "then runaway" ? "skipped" : "ok", "ok"]);
+      expect(result.filter(r => r.type === "retry" || r.type === "skip").map(r => r.type))
+        .toEqual(failure === "then runaway" ? ["skip"] : []);
+      expect(starts.filter(t => t === "Second.")).toHaveLength(2);
+    } finally { fail.resolve(); await read.fence(); }
+  });

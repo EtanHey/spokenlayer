@@ -118,7 +118,7 @@ Use `http://127.0.0.1:<port>`; the server binds IPv4 loopback.
 | `GET /v1/speak/:id/piece/:n` | Waits for complete `audio/wav` or `audio/mpeg`, selected with `--audio-format`; `404` for unknown/expired IDs or out-of-range indices, `410` after Stop, `422 {skip:true, reason, index}` after two duration, deadline or generation-limit failures, `502` on other synthesis failure. |
 | `DELETE /v1/speak/:id` | `204`, including repeat cancellation. Stops all jobs owned by the calling client, aborting active synthesis and releasing waiting GETs. Other clients keep their place. |
 | `POST /v1/speak/:id/play-end` | `204` releases the playback slot after the client finishes playing. Queued jobs return `409`. |
-| `GET /v1/speak/:id/events` | `200 text/event-stream`: `queued` with `position` (zero for active) and `speakingClient`, then `piece-ready` with index, text, pad, duration, synthesis time and cache state; `piece-failed` with index, text, pad, a short excerpt, and reason `duration` or `generation-limit` for skipped pieces; then `done` for synthesis completion, `cancelled` or `error`. Set `?playback=1` to keep the stream open after `done`. Without it, the stream ends at `done` and reconnecting with its terminal `Last-Event-ID` gets `204`. Unknown IDs return `404`, cancelled IDs `410`. |
+| `GET /v1/speak/:id/events` | `200 text/event-stream`: `queued` with `position` (zero for active) and `speakingClient`, then `piece-ready` with index, text, pad, duration, synthesis time and cache state; `piece-failed` with index, text, pad, a short excerpt, and reason `duration` or `generation-limit` for skipped file pieces, or `runaway_cut` or `pause_release` for skipped PCM pieces; then `done` for synthesis completion, `cancelled` or `error`. Set `?playback=1` to keep the stream open after `done`. Without it, the stream ends at `done` and reconnecting with its terminal `Last-Event-ID` gets `204`. Unknown IDs return `404`, cancelled IDs `410`. |
 
 A client with a streaming clone daemon can request `"playbackFormat":"pcm-ndjson-v1"`
 on Speak. When the 202 response echoes that format, open one
@@ -137,6 +137,15 @@ and `repeated_from_piece_start` when word alignment is unavailable. A second
 cut emits `skip` with a reason and excerpt and continues to the next piece.
 Require exactly one final `read-end` with `status:"ok"` for successful completion.
 An error or truncated response after audio starts requires an explicit new read.
+
+When a 512 KiB PCM staging buffer stays full without a pull for 60 seconds
+(`live --pause-release-ms 60000`), the server releases the upstream worker.
+The playback lease stays active. On resume the client receives the buffered
+samples, then a `retry` with reason `pause_release` before the piece repeats
+from its start. A fully received piece plays once. A failed lookahead
+can restart silently until the piece emits its first audio record, even after
+`piece-start`. This recovery, pause releases and runaway cuts share one
+restart per piece. A cut or release with no restart left emits `skip`.
 
 PCM uses raw daemon samples with the selected model and voice reference.
 File-based EQ, tempo, loudness processing and the MP3/WAV disk cache belong to
