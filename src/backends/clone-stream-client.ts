@@ -88,6 +88,7 @@ export function startCloneStream(options: StreamOptions) {
   const clock = options.clock ?? systemClock;
   const controller = new AbortController();
   let muted = false;
+  let resumeDrain: (() => void) | undefined;
   let deleteReply: Promise<void> | undefined;
   async function control(method: "DELETE" | "PATCH") {
     const response = await send(url + "/" + requestId, {
@@ -99,7 +100,12 @@ export function startCloneStream(options: StreamOptions) {
   }
   function cancel() {
     muted = true;
-    return deleteReply ??= control("DELETE");
+    resumeDrain?.();
+    return deleteReply ??= control("DELETE").catch(error => {
+      deleteReply = undefined;
+      disconnect();
+      throw error;
+    });
   }
   function disconnect() {
     controller.abort(new CloneStreamError("disconnect", "Stream disconnected by caller"));
@@ -166,9 +172,17 @@ export function startCloneStream(options: StreamOptions) {
         for (let i = 0; i < pcm.length; i++) pcm[i] = bytes.readInt16LE(i * 2);
         const drain = options.onAudio({ seq: frame.seq, sampleOffset, pcm });
         if (drain) {
-          // Local backpressure has its own stall ceiling. Resume the wire clock when reading again.
+          // The frame clock measures upstream silence only while we are pulling.
           disarm?.();
-          await drain;
+          const wake = Promise.withResolvers<void>();
+          resumeDrain = () => wake.resolve();
+          controller.signal.addEventListener("abort", resumeDrain, { once: true });
+          try {
+            if (!muted && !controller.signal.aborted) await Promise.race([drain, wake.promise]);
+          } finally {
+            controller.signal.removeEventListener("abort", resumeDrain);
+            resumeDrain = undefined;
+          }
           controller.signal.throwIfAborted();
           frameDeadline = clock.now() + 5000;
           arm();
@@ -229,7 +243,9 @@ export function startCloneStream(options: StreamOptions) {
       const failure = controller.signal.aborted ? controller.signal.reason : cause;
       disarm?.();
       try {
-        if (!(failure instanceof CloneStreamError && failure.kind === "http")) await cancel();
+        // An explicit cancel already attempted DELETE. Its caller owns any retry.
+        if (muted) await deleteReply;
+        else if (!(failure instanceof CloneStreamError && failure.kind === "http")) await cancel();
       } catch (deleteError) {
         throw new CloneStreamError(failure instanceof CloneStreamError ? failure.kind : "network",
           "Stream failed and DELETE was unsuccessful", undefined, { cause: new AggregateError([failure, deleteError]) });
