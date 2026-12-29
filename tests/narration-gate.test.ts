@@ -175,6 +175,18 @@ test("--script matches the full segment across cues and rejects a changed or mis
   expect(checkDisplay(display(""), script).status).toBe("FAIL");
 });
 
+for (const [question, answer] of [
+  ["I was going to —", "Right."],
+  ["So the answer is", "— no."],
+  ["Wait -", "yes."],
+] as const) {
+  test(`spaced dash at a segment edge: ${question} / ${answer}`, () => {
+    const script = `## Segment c1q\n${question}\n## Segment c1a\n${answer}`;
+    const html = JSON.stringify({ cues: [{ text: question }, { text: answer }] });
+    expect(checkDisplay(html, script).status).toBe("PASS");
+  });
+}
+
 for (const length of [2, 26]) {
   test(`display tolerates dash typography but preserves words and numbers at length ${length}`, () => {
     const prefix = "word ".repeat(length - 2);

@@ -270,12 +270,8 @@ interface ExtractedDisplay {
 }
 
 /**
- * Pull the displayed teleprompter text out of the cinema HTML. renderV4 embeds
- * a `tpdata` JSON object whose every scene has
- *   cues: [{ ..., text: <SCRIPT>, words: [{ word, start, end }, ...] }]
- * The `text` field and each `words[].word` are the spine that the audience sees.
- * We extract them by scanning the embedded JSON literals rather than relying on
- * a particular minification.
+ * Scan the HTML for JSON string fields named `text` and `word`.
+ * Compare the text fields in document order and check both fields for garble.
  */
 function extractDisplay(html: string): ExtractedDisplay {
   const texts: string[] = [];
@@ -420,8 +416,9 @@ interface ScriptSegment {
 }
 
 /**
- * Parse narration up to the next heading, divider or end of file.
- * Table and quote lines can occur between narration lines.
+ * Read each segment up to the next ## heading or --- divider, including
+ * the last block through end of file. Drop table (|) and quote (>) lines
+ * only. Mark a note with > or put it after a --- divider.
  */
 function parseScriptSegments(scriptText: string): ScriptSegment[] {
   const re = /##\s+Segment\s+(c\d+[qa])\b[^\n]*\n([\s\S]*?)(?=\n##\s|\n---|$)/g;
@@ -443,7 +440,7 @@ function parseScriptSegments(scriptText: string): ScriptSegment[] {
 function normalizeForCompare(value: string): string {
   return value.toLowerCase()
     .replace(/’/g, "'")
-    .replace(/([\p{L}\p{N}])\s*([-–—])\s*(?=[\p{L}\p{N}])/gu, "$1$2")
+    .replace(/\s*([-–—])\s*/gu, "$1")
     .replace(/(\p{N})–(?=\p{N})/gu, "$1-")
     .replace(/\s+/g, " ").trim();
 }
