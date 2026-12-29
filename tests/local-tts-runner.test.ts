@@ -63,6 +63,8 @@ test("synth provenance is committed only after the selected WAV is validated", (
   );
 
   expect(writeIndexes).toHaveLength(2);
+  expect(cacheHitValidation).toBeGreaterThanOrEqual(0);
+  expect(synthesizedValidation).toBeGreaterThanOrEqual(0);
   expect(writeIndexes[0]).toBeGreaterThan(cacheHitValidation);
   expect(writeIndexes[0]).toBeLessThan(cacheHitReceipt);
   expect(writeIndexes[1]).toBeGreaterThan(synthesizedValidation);
@@ -153,7 +155,7 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
   writeFileSync(cachedTake, "frozen-wave");
 
   try {
-    const result = spawnChecked([
+    const run = () => spawnChecked([
         "bun",
         "bin/local-tts-runner.ts",
         "--text",
@@ -172,6 +174,7 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
       cwd: path.resolve(import.meta.dir, ".."),
       timeout: 20_000,
     });
+    const result = run();
     expect(result.exitCode).toBe(0);
     expect(result.stderr.toString()).toContain(`cache HIT key=${cacheKey}`);
     expect(await Bun.file(output).text()).toBe("frozen-wave");
@@ -180,6 +183,14 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
       cacheKey,
       cacheEnabled: true,
     });
+
+    writeFileSync(cachedTake, "");
+    writeFileSync(`${output}.spoken.txt`, "previous speech");
+    const empty = run();
+    expect(empty.exitCode).not.toBe(0);
+    expect(empty.stderr.toString()).toContain("cache HIT but frozen WAV is empty");
+    expect(await Bun.file(`${output}.spoken.txt`).text()).toBe("previous speech");
+    expect(existsSync(`${output}.cache.json`)).toBe(false);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
