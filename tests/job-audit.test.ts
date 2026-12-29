@@ -306,6 +306,46 @@ test("a legacy finish marker may already name the inode of a personal copy", asy
   expect(await Bun.file(join(copy, "keep")).exists()).toBe(true);
 });
 
+test("segment case variants keep separate audio and words on first render and rerender", async () => {
+  const dir = await scratch();
+  const segments = [
+    { id: "Intro", title: "First", script: "alpha" },
+    { id: "intro", title: "Second", script: "beta" },
+    { id: "INTRO", title: "Third", script: "gamma" },
+  ];
+  await createJobFromPayload({ job_id: "sample", renderer: "fake", voice_profile: "sample", segments }, dir);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await renderJob("sample", dir, { qwen: {}, external: {} });
+    const { manifest } = await getJobResult("sample", dir);
+    const words = await Promise.all(manifest.segments.map(async (part) => {
+      const file = await Bun.file(part.words_path).json();
+      return [part.id, file.segment_id, file.words[0].word];
+    }));
+    expect(words).toEqual(segments.map(({ id, script }) => [id, id, script]));
+    const audio = await Promise.all(manifest.segments.map(part => lstat(part.audio_path, { bigint: true })));
+    expect(new Set(audio.map(file => file.ino)).size).toBe(segments.length);
+  }
+});
+
+test("an existing job with two names for one segment folder keeps unrelated files", async () => {
+  const dir = await scratch();
+  const { job_path } = await createJobFromPayload({
+    job_id: "sample", renderer: "fake", voice_profile: "sample",
+    segments: [{ id: "first", title: "First", script: "alpha" }, { id: "other", title: "Second", script: "beta" }],
+  }, dir);
+  const root = join(dirname(job_path), "artifacts");
+  const first = join(root, "segments", "first");
+  await mkdir(first, { recursive: true });
+  await symlink(first, join(root, "segments", "other"), "dir");
+  const saved = join(root, "variant-2", "segments", "other");
+  await mkdir(saved, { recursive: true });
+  await writeFile(join(saved, "words.json"), "keep");
+  const { manifest } = await renderJob("sample", dir, { qwen: {}, external: {} });
+  expect((await Bun.file(manifest.segments[0].words_path).json()).segment_id).toBe("first");
+  expect((await Bun.file(manifest.segments[1].words_path).json()).segment_id).toBe("other");
+  expect(await readFile(join(saved, "words.json"), "utf8")).toBe("keep");
+});
+
 test("bakeoff rejects normalized collisions before creating jobs", async () => {
   const dir = await scratch();
   const spec = join(dir, "spec.json");

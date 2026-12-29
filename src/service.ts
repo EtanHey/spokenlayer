@@ -1,8 +1,9 @@
 import type { ExternalCommandConfig, VoiceLayerQwen3Config } from "./core/render-types.js";
-import { readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { readEnv } from "./core/env.js";
+import { resolveWithinRoot } from "./path-safety.js";
 
 import {
   ensureDirectory,
@@ -177,14 +178,18 @@ const updates = new Map<string, Promise<void>>();
 type JobGeneration = { ino: bigint; ctimeNs: bigint };
 const rendering = new Map<string, JobGeneration>();
 
+async function directoryKey(dir: string) {
+  const { dev, ino } = await stat(dir, { bigint: true });
+  return `${dev}:${ino}`;
+}
+
 // The directory survives job.json replacement. Different spellings can name
 // one directory, while on a case-sensitive volume they can name distinct jobs.
 async function jobKey(jobId: string, dataDir: string, operation: "create" | "status" | "read" = "read") {
   const { jobDir } = pathsForJob(jobId, dataDir);
   if (operation === "create") await ensureDirectory(jobDir);
   try {
-    const { dev, ino } = await stat(jobDir, { bigint: true });
-    return `${dev}:${ino}`;
+    return await directoryKey(jobDir);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     throw new Error(operation === "status" ? `Status not found for job: ${jobId}` : `Job not found: ${jobId}`);
@@ -370,6 +375,7 @@ async function renderCurrentJob(
     await writeStatus(jobId, status, dataDir);
   });
 
+  const renderedFolders = new Set<string>();
   for (let index = 0; index < job.segments.length; index += 1) {
     const segment = job.segments[index];
     status = {
@@ -384,10 +390,20 @@ async function renderCurrentJob(
     await publish(() => writeStatus(jobId, status, dataDir));
 
     try {
+      // Keep the authored ID and the usual layout unless the volume maps this
+      // segment to an earlier one's folder. Isolate all files, including chunks.
+      const segmentDir = resolveWithinRoot(manifest.artifacts_dir, "segments", segment.id);
+      await ensureDirectory(segmentDir);
+      const folder = await directoryKey(segmentDir);
+      const artifactsDir = renderedFolders.has(folder)
+        ? await mkdtemp(path.join(manifest.artifacts_dir, "variant-"))
+        : manifest.artifacts_dir;
+      renderedFolders.add(folder);
+
       let result: RenderManifestSegment;
       if (job.renderer === "fake") {
         result = await renderFakeSegment(segment.id, segment, job, {
-          artifactsDir: manifest.artifacts_dir,
+          artifactsDir,
           dataDir,
         });
       } else if (job.renderer === "voicelayer-qwen3") {
@@ -395,7 +411,7 @@ async function renderCurrentJob(
           segment.id,
           segment,
           {
-            artifactsDir: manifest.artifacts_dir,
+            artifactsDir,
             dataDir,
             jobId: job.job_id,
             voiceProfile: job.voice_profile,
@@ -408,7 +424,7 @@ async function renderCurrentJob(
           segment,
           {
             takes,
-            artifactsDir: manifest.artifacts_dir,
+            artifactsDir,
             dataDir,
             jobId: job.job_id,
             voiceProfile: job.voice_profile,
