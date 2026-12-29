@@ -1,10 +1,28 @@
-import { expect, test } from "bun:test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { trimAudioSilence } from "../src/audio.js";
 
-const scratch = () => mkdtemp(join(tmpdir(), "job-render-"));
+import { renderSegment } from "../src/pipelines/job-render/index.js";
+import { normalizeWordTimingsForScript } from "../src/word-timing-repair.js";
+import { parseNarrationJob } from "../src/schema.js";
+import { createJobFromPayload, getStatusSummary, renderJob } from "../src/service.js";
+import { createBakeoffJobsFromFile } from "../src/bakeoff.js";
+import { listJobIds } from "../src/service.js";
+import { renderSegment as renderExternal } from "../src/renderers/external-command.js";
+import { parseProfilesYaml, qwenConfigFromProfile } from "../src/profiles.js";
+
+const temporaryDirs: string[] = [];
+async function scratch() {
+  const dir = await mkdtemp(join(tmpdir(), "job-render-"));
+  temporaryDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  for (const dir of temporaryDirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
 
 test("tail trim preserves the final tone after an internal pause", async () => {
   const dir = await scratch();
@@ -19,7 +37,6 @@ test("tail trim preserves the final tone after an internal pause", async () => {
     .some(value => value > 1000)).toBe(true);
 });
 
-import { renderSegment } from "../src/pipelines/job-render/index.js";
 
 test("trimmed timings come from the delivered audio", async () => {
   const dir = await scratch();
@@ -43,14 +60,12 @@ test("trimmed timings come from the delivered audio", async () => {
   expect(words[0].start).toBe(0.12);
 });
 
-import { normalizeWordTimingsForScript } from "../src/word-timing-repair.js";
 
 test("mixed script repair retains non-Latin words", () => {
   const words = ["Hello", "שלום", "world"].map((word, index) => ({ word, index, start: index, end: index + 1 }));
   expect(normalizeWordTimingsForScript("Hello שלום world", words, 3).words).toEqual(words);
 });
 
-import { parseNarrationJob } from "../src/schema.js";
 
 test("duplicate segment IDs fail before artifact paths collide", () => {
   expect(() => parseNarrationJob({ voice_profile: "sample", segments: [
@@ -59,7 +74,6 @@ test("duplicate segment IDs fail before artifact paths collide", () => {
   ] })).toThrow("Duplicate segment");
 });
 
-import { createJobFromPayload, getStatusSummary, renderJob } from "../src/service.js";
 
 function createSample(dir: string, script = "First") {
   return createJobFromPayload({
@@ -119,8 +133,6 @@ test("rerender clears terminal markers and previous results", async () => {
   }
 });
 
-import { createBakeoffJobsFromFile } from "../src/bakeoff.js";
-import { listJobIds } from "../src/service.js";
 
 test("bakeoff rejects normalized collisions before creating jobs", async () => {
   const dir = await scratch();
@@ -141,7 +153,6 @@ test("no output cannot reuse an earlier recording", async () => {
   await expect(externalRender(dir, undefined, "process.exit(0)")).rejects.toThrow("did not create expected audio");
 });
 
-import { renderSegment as renderExternal } from "../src/renderers/external-command.js";
 
 test("timeout bounds a renderer that ignores SIGTERM", async () => {
   const dir = await scratch();
@@ -166,4 +177,18 @@ test("fractional word limit makes progress", () => {
     console.log(utterancesV1("Hello", { pause_strategy: "punctuation", max_utterance_words: 0.5 })[0].text);
   `], { timeout: 300, killSignal: "SIGKILL" });
   expect(child.stdout.toString().trim()).toBe("Hello");
+});
+
+
+test("quoted hashes survive profile comments", () => {
+  for (const quote of ['"', "'"]) {
+    const [profile] = parseProfilesYaml(`profiles:
+  - id: sample
+    renderer: voicelayer-qwen3
+    render:
+      reference_text: ${quote}Fix #42 today${quote} # comment
+      model: basic # comment
+`);
+    expect(qwenConfigFromProfile(profile)).toMatchObject({ reference_text: "Fix #42 today", model: "basic" });
+  }
 });
