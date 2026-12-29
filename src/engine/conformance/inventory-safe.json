@@ -32,6 +32,7 @@
     "deepEquals": "Data, CPU transform, local file, or runtime metadata only; no socket/process creation or wall-clock API.",
     "deepMatch": "Data, CPU transform, local file, or runtime metadata only; no socket/process creation or wall-clock API.",
     "deflateSync": "Data, CPU transform, local file, or runtime metadata only; no socket/process creation or wall-clock API.",
+    "diff": "In-memory text and array comparisons and patch processing only; Bun 1.5 rejects the timeout option.",
     "embeddedFiles": "Data, CPU transform, local file, or runtime metadata only; no socket/process creation or wall-clock API.",
     "enableANSIColors": "Data, CPU transform, local file, or runtime metadata only; no socket/process creation or wall-clock API.",
     "env": "Data, CPU transform, local file, or runtime metadata only; no socket/process creation or wall-clock API.",

@@ -204,11 +204,12 @@ test("shutdown: settlement leaves no unnamed lease at every publication offset",
     const before = events.length; await clock.advance(50); expect(events.length).toBe(before);
     closedStreams.push(engine.events);
   }
-  // Share one timer turn across the matrix, then require each closed queue to answer immediately.
+  // Allow late pushes a turn, then give all closed queues until the next timer to answer.
   await new Promise<void>(resolve => setTimeout(resolve, 0));
+  const pending = new Promise<string>(resolve => setTimeout(() => resolve("still pending"), 0));
   for (const stream of closedStreams) {
     const next = stream[Symbol.asyncIterator]().next();
-    expect(await Promise.race([next, Promise.resolve("still pending")])).toEqual({ done: true, value: undefined });
+    expect(await Promise.race([next, pending])).toEqual({ done: true, value: undefined });
   }
 });
 

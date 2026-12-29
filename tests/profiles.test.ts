@@ -10,6 +10,23 @@ function createTempDir(): string {
   return mkdtempSync(path.join(os.tmpdir(), "narrationlayer-profiles-"));
 }
 
+function clearReferenceOverrides() {
+  const saved = new Map<string, string | undefined>();
+  for (const key of [
+    "SPOKENLAYER_QWEN3_REFERENCE_CLIP", "NARRATIONLAYER_QWEN3_REFERENCE_CLIP",
+    "SPOKENLAYER_QWEN3_REFERENCE_CLIPS", "NARRATIONLAYER_QWEN3_REFERENCE_CLIPS",
+  ]) {
+    saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  return () => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
 test("local profile overlay can select a local renderer without hardcoding profile names", async () => {
   const dataDir = createTempDir();
   const profileDir = createTempDir();
@@ -47,6 +64,7 @@ test("local profile overlay can select a local renderer without hardcoding profi
   process.env.SPOKENLAYER_PROFILES_FILE = profilesPath;
   process.env.SPOKENLAYER_DATA_DIR = dataDir;
 
+  const restoreReferences = clearReferenceOverrides();
   try {
     const created = await createJobFromPayload({
       job_id: "local-profile-job",
@@ -76,6 +94,7 @@ test("local profile overlay can select a local renderer without hardcoding profi
       reference_text: "local reference text",
     });
   } finally {
+    restoreReferences();
     if (previousProfilesFile === undefined) {
       delete process.env.SPOKENLAYER_PROFILES_FILE;
     } else {
@@ -244,7 +263,6 @@ test("speaker aliases resolve to the latest accepted canonical profile", async (
 test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
   const profileDir = createTempDir();
   const previousProfilesFile = process.env.SPOKENLAYER_PROFILES_FILE;
-  const previousReferenceClip = process.env.NARRATIONLAYER_QWEN3_REFERENCE_CLIP;
   const profilesPath = path.join(profileDir, "fixture.yaml");
   const profileYaml = `profiles:
   - id: theo-c4s
@@ -267,6 +285,7 @@ test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
   writeFileSync(profilesPath, profileYaml);
   process.env.SPOKENLAYER_PROFILES_FILE = profilesPath;
 
+  const restoreReferences = clearReferenceOverrides();
   try {
     const profiles = parseProfilesYaml(profileYaml, profilesPath);
     expect(qwenConfigFromProfile(profiles[0])).toMatchObject({
@@ -298,11 +317,7 @@ test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
     } else {
       process.env.SPOKENLAYER_PROFILES_FILE = previousProfilesFile;
     }
-    if (previousReferenceClip === undefined) {
-      delete process.env.NARRATIONLAYER_QWEN3_REFERENCE_CLIP;
-    } else {
-      process.env.NARRATIONLAYER_QWEN3_REFERENCE_CLIP = previousReferenceClip;
-    }
+    restoreReferences();
     rmSync(profileDir, { recursive: true, force: true });
   }
 });
