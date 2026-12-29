@@ -105,6 +105,32 @@ test("legacy migration without hard links copies exclusively and keeps newer tak
   } finally { links.mockRestore(); await f.close(); }
 });
 
+test("checked legacy hit stamps the original when link and copy both fail", async () => {
+  const f = await fixture(0);
+  const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+  try {
+    const args = { ...f.args, sampleRate: 16000 };
+    const base = computeContentHashKey({ spokenText: normalizeForSpeech(args.text),
+      referenceAudioSha256: await hashReferenceClip(args.resolved.referenceClip),
+      referenceText: args.resolved.referenceText, params: { takeChecks: args.takeChecks } });
+    const low = await renderLocalTts({ ...args, cache: false });
+    const legacy = path.join(args.cacheDir, `${base}.wav`);
+    await writeFile(legacy, await readFile(args.output));
+    const copy = fs.copyFile;
+    const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
+      if (to === path.join(args.cacheDir, `${low.cacheKey}.wav`)) throw new Error("copy unavailable");
+      return copy(from, to, mode);
+    });
+    try {
+      expect(await renderLocalTts(args)).toMatchObject({ kind: "cache-hit", cachePath: legacy });
+      expect((await receipt(args.output)).takeChecks.cachedChecks).toMatchObject({ action: "re-judged" });
+      expect(await renderLocalTts(args)).toMatchObject({ kind: "cache-hit", cachePath: legacy });
+      expect((await receipt(args.output)).takeChecks.cachedChecks).toBeUndefined();
+      expect(await readTakeChecksVersion(args.cacheDir, base)).toBe(TAKE_CHECKS_VERSION);
+    } finally { copies.mockRestore(); }
+  } finally { links.mockRestore(); await f.close(); }
+});
+
 test("unchecked opaque legacy bytes still hit at the default rate", async () => {
   const f = await fixture(0);
   try {

@@ -169,11 +169,20 @@ test("named profile supplies endpoint and auth only when flags are absent", asyn
     expect(overridden.code, overridden.stderr).toBe(0);
     expect(cli.requests).toHaveLength(2); expect(selected.requests).toHaveLength(0);
     expect(cli.requests[1]).toMatchObject({ url: `${cli.url}/synthesize`, headers: { authorization: "Bearer synthetic-token" } });
-    const profileOnly = await runner(cli, ["--text", "Hello", "--output", path.join(cli.root, "out.wav"),
-      "--reference", "compat-voice", "--no-cache"]);
+    const named = ["--text", "Hello", "--output", path.join(cli.root, "out.wav"),
+      "--reference", "compat-voice", "--no-cache"];
+    const profileOnly = await runner(cli, named);
     expect(profileOnly.code, profileOnly.stderr).toBe(0);
     expect(cli.requests).toHaveLength(2); expect(selected.requests).toHaveLength(1);
     expect(selected.requests[0]).toMatchObject({ url: `${selected.url}/synthesize`, headers: { authorization: "Bearer profile-token" } });
+    const urlOnly = await runner(cli, [...named, "--daemon-url", cli.url]);
+    expect(urlOnly.code, urlOnly.stderr).toBe(0);
+    expect(cli.requests).toHaveLength(3); expect(selected.requests).toHaveLength(1);
+    expect(cli.requests[2]).toMatchObject({ url: `${cli.url}/synthesize`, headers: { authorization: "Bearer profile-token" } });
+    const authOnly = await runner(cli, [...named, "--auth-token-file", path.join(cli.root, "auth")]);
+    expect(authOnly.code, authOnly.stderr).toBe(0);
+    expect(cli.requests).toHaveLength(3); expect(selected.requests).toHaveLength(2);
+    expect(selected.requests[1]).toMatchObject({ url: `${selected.url}/synthesize`, headers: { authorization: "Bearer synthetic-token" } });
     expect(JSON.parse(await readFile(path.join(cli.root, "out.wav.cache.json"), "utf8")).cacheEnabled).toBe(false);
   } finally { await cli.close(); await selected.close(); }
 }, 30000);

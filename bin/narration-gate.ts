@@ -6,7 +6,7 @@
  *   1. DISPLAY == SCRIPT  — the teleprompter spine must show clean script text,
  *      never whisper-garble mishears (e.g. "clod"/"clawed" for "Claude"). If a
  *      script is supplied, each segment's script text must appear verbatim in
- *      the HTML.
+ *      the HTML in script order, allowing cosmetic typography differences.
  *   2. EXPERT TONE/BODY/CONSISTENCY — the expert segments must match the target
  *      TONE (loudness-invariant spectral TILT = hp_mean − body_mean) of the
  *      supplied tone-anchor clip, AND match the BODY loudness + CONSISTENCY of
@@ -270,12 +270,8 @@ interface ExtractedDisplay {
 }
 
 /**
- * Pull the displayed teleprompter text out of the cinema HTML. renderV4 embeds
- * a `tpdata` JSON object whose every scene has
- *   cues: [{ ..., text: <SCRIPT>, words: [{ word, start, end }, ...] }]
- * The `text` field and each `words[].word` are the spine that the audience sees.
- * We extract them by scanning the embedded JSON literals rather than relying on
- * a particular minification.
+ * Scan the HTML for JSON string fields named `text` and `word`.
+ * Compare the text fields in document order and check both fields for garble.
  */
 function extractDisplay(html: string): ExtractedDisplay {
   const texts: string[] = [];
@@ -366,9 +362,19 @@ function checkDisplay(
       // teleprompter text fields. Normalize once for tolerant substring tests.
       const displayNorm = normalizeForCompare(texts.join(" "));
       const missing: string[] = [];
+      let cursor = 0;
       for (const seg of segments) {
-        if (!displayNorm.includes(normalizeForCompare(seg.text))) {
+        const text = normalizeForCompare(seg.text);
+        let start = displayNorm.indexOf(text, cursor);
+        // A prefix of a different number or a suffix of a different word
+        // cannot satisfy this segment. Keep looking for a complete match.
+        while (start !== -1 && (insideWord(displayNorm, start) || insideWord(displayNorm, start + text.length))) {
+          start = displayNorm.indexOf(text, start + 1);
+        }
+        if (start === -1) {
           missing.push(`${seg.id}: ${truncate(seg.text, 72)}`);
+        } else {
+          cursor = start + text.length;
         }
       }
       if (missing.length > 0) {
@@ -377,7 +383,7 @@ function checkDisplay(
           `${missing.length} script segment(s) not faithfully displayed:`,
         );
         for (const m of missing.slice(0, 18)) {
-          lines.push(`  MISSING: ${m}`);
+          lines.push(`  MISSING: ${m} (absent or out of order)`);
         }
       } else {
         lines.push(
@@ -388,6 +394,12 @@ function checkDisplay(
   }
 
   return { name: "DISPLAY==SCRIPT", status, lines };
+}
+
+function insideWord(display: string, offset: number): boolean {
+  const adjacent = /(?<=[\p{L}\p{N}])(?=[\p{L}\p{N}])/uy;
+  adjacent.lastIndex = offset;
+  return adjacent.test(display);
 }
 
 function escapeRegExp(value: string): string {
@@ -404,15 +416,15 @@ interface ScriptSegment {
 }
 
 /**
- * Parse narration up to the next heading, divider or end of file. Without
- * a closing delimiter, a table or blockquote starts the final block's footer.
+ * Read each segment up to the next ## heading or --- divider, including
+ * the last block through end of file. Drop table (|) and quote (>) lines
+ * only. Mark a note with > or put it after a --- divider.
  */
 function parseScriptSegments(scriptText: string): ScriptSegment[] {
   const re = /##\s+Segment\s+(c\d+[qa])\b[^\n]*\n([\s\S]*?)(?=\n##\s|\n---|$)/g;
   const segments: ScriptSegment[] = [];
   for (let m = re.exec(scriptText); m; m = re.exec(scriptText)) {
-    const body = re.lastIndex === scriptText.length ? m[2].split(/^[|>]/m, 1)[0] : m[2];
-    const text = body.trim();
+    const text = m[2].replace(/^[ \t]*[|>].*$/gm, "").trim();
     if (text.length > 0) segments.push({ id: m[1], text });
   }
   return segments;
@@ -428,7 +440,8 @@ function parseScriptSegments(scriptText: string): ScriptSegment[] {
 function normalizeForCompare(value: string): string {
   return value.toLowerCase()
     .replace(/’/g, "'")
-    .replace(/([\p{L}\p{N}][-–—])\s+(?=[\p{L}\p{N}])/gu, "$1")
+    .replace(/\s*([-–—])\s*/gu, "$1")
+    .replace(/(\p{N})–(?=\p{N})/gu, "$1-")
     .replace(/\s+/g, " ").trim();
 }
 

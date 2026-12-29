@@ -175,6 +175,32 @@ test("--script matches the full segment across cues and rejects a changed or mis
   expect(checkDisplay(display(""), script).status).toBe("FAIL");
 });
 
+for (const [question, answer] of [
+  ["I was going to —", "Right."],
+  ["So the answer is", "— no."],
+  ["Wait -", "yes."],
+] as const) {
+  test(`spaced dash at a segment edge: ${question} / ${answer}`, () => {
+    const script = `## Segment c1q\n${question}\n## Segment c1a\n${answer}`;
+    const html = JSON.stringify({ cues: [{ text: question }, { text: answer }] });
+    expect(checkDisplay(html, script).status).toBe("PASS");
+  });
+}
+
+for (const length of [2, 26]) {
+  test(`display tolerates dash typography but preserves words and numbers at length ${length}`, () => {
+    const prefix = "word ".repeat(length - 2);
+    const script = `## Segment c1q\n${prefix}well-known 3-5.`;
+    const compare = (text: string) => checkDisplay(tinyHtml(prefix + text, []), script).status;
+    expect(compare("well-known 3–5.")).toBe("PASS");
+    expect(compare("well - known 3-5.")).toBe("PASS");
+    expect(compare("well - known 3 – 6.")).toBe("FAIL");
+    expect(compare("well - known 3.")).toBe("FAIL");
+    expect(compare("well - unknown 3–5.")).toBe("FAIL");
+    expect(compare("well 3–5.")).toBe("FAIL");
+  });
+}
+
 for (const [written, cues, expected] of [
   ["now—then", ["now—", "then"], "PASS"],
   ["Mary-Kate", ["Mary-", "Kate"], "PASS"],
@@ -191,13 +217,49 @@ for (const [written, cues, expected] of [
   });
 }
 
+for (const body of [
+  "Start.\n| Heading |\n| --- |\n| Value |\nEnd.",
+  "Start.\n> Aside\nEnd.",
+  "Start.\n| First |\nEnd.\n| Second |",
+  "Start.\nEnd.\n| Last |",
+  "Start.\nEnd.\n> Aside",
+  "Start.\nEnd.",
+]) {
+  test(`last segment checks all narration in ${JSON.stringify(body)}`, () => {
+    const script = `## Segment c1q\n${body}`;
+    expect(checkDisplay(tinyHtml("Start. End.", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Start.", []), script).status).toBe("FAIL");
+  });
+}
+
 for (const footer of ["| Voice | Role |", "> Credits"]) {
   test(`last segment excludes footer ${footer}`, () => {
     const script = `## Segment c1q\nQuestion?\n## Segment c1a\nAnswer.\n${footer}\nMore metadata`;
-    expect(checkDisplay(tinyHtml("Question? Answer.", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Question? Answer. More metadata", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Question? Answer.", []), script).status).toBe("FAIL");
+    const marked = script.replace("More metadata", "> More metadata");
+    expect(checkDisplay(tinyHtml("Question? Answer.", []), marked).status).toBe("PASS");
     expect(checkDisplay(tinyHtml("Question?", []), script).status).toBe("FAIL");
   });
 }
+
+test("display consumes distinct segments in script order across cues", () => {
+  const script = "## Segment c1q\nFirst question?\n## Segment c1a\nSecond answer.";
+  const display = (...texts: string[]) => JSON.stringify(texts.map(text => ({ text })));
+  expect(checkDisplay(display("First", "question?", "Second answer."), script).status).toBe("PASS");
+  expect(checkDisplay(display("Second answer.", "First question?"), script).status).toBe("FAIL");
+});
+
+test("segment matching cannot consume a fragment of a changed range or word", () => {
+  expect(checkDisplay(tinyHtml("3–50", []), "## Segment c1q\n3-5").status).toBe("FAIL");
+  expect(checkDisplay(tinyHtml("unwell - known", []), "## Segment c1q\nwell-known").status).toBe("FAIL");
+});
+
+test("repeated narration requires a second occurrence", () => {
+  const script = "## Segment c1q\nAgain.\n## Segment c1a\nAgain.";
+  expect(checkDisplay(tinyHtml("Again. Again.", []), script).status).toBe("PASS");
+  expect(checkDisplay(tinyHtml("Again.", []), script).status).toBe("FAIL");
+});
 
 test("--script segment presence: a substituted segment word fails the gate", () => {
   // Display faithfully shows c1q but NOT c1a (substituted text).
