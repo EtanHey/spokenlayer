@@ -138,7 +138,7 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "narrationlayer-cache-receipt-"));
   const output = path.join(dataDir, "take.wav");
   const reference = path.join(dataDir, "reference.wav");
-  const token = path.join(dataDir, "daemon.secret");
+  const token = path.join(dataDir, "fixture-auth");
   const cacheDir = path.join(dataDir, "cache");
   mkdirSync(cacheDir);
   writeFileSync(reference, "reference");
@@ -401,7 +401,7 @@ test("computeContentHashKey: omitting a param equals passing it undefined (absen
 
 test("local runner warns loudly for direct superseded profiles", () => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "narrationlayer-local-runner-drift-"));
-  const profilesPath = path.join(dataDir, "profiles.local.yaml");
+  const profilesPath = path.join(dataDir, "fixture.yaml");
   writeFileSync(
     profilesPath,
     `profiles:
@@ -435,7 +435,7 @@ test("local runner warns loudly for direct superseded profiles", () => {
       cwd: path.resolve(import.meta.dir, ".."),
       env: {
         ...process.env,
-        NARRATIONLAYER_PROFILES_FILE: profilesPath,
+        SPOKENLAYER_PROFILES_FILE: profilesPath,
       },
       timeout: 20_000,
     });

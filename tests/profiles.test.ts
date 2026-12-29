@@ -13,9 +13,9 @@ function createTempDir(): string {
 test("local profile overlay can select a local renderer without hardcoding profile names", async () => {
   const dataDir = createTempDir();
   const profileDir = createTempDir();
-  const previousProfilesFile = process.env.NARRATIONLAYER_PROFILES_FILE;
+  const previousProfilesFile = process.env.SPOKENLAYER_PROFILES_FILE;
   const previousDataDir = process.env.SPOKENLAYER_DATA_DIR;
-  const profilesPath = path.join(profileDir, "profiles.local.yaml");
+  const profilesPath = path.join(profileDir, "fixture.yaml");
   writeFileSync(
     profilesPath,
     `profiles:
@@ -44,7 +44,7 @@ test("local profile overlay can select a local renderer without hardcoding profi
       reference_text: local reference text
 `,
   );
-  process.env.NARRATIONLAYER_PROFILES_FILE = profilesPath;
+  process.env.SPOKENLAYER_PROFILES_FILE = profilesPath;
   process.env.SPOKENLAYER_DATA_DIR = dataDir;
 
   try {
@@ -77,9 +77,9 @@ test("local profile overlay can select a local renderer without hardcoding profi
     });
   } finally {
     if (previousProfilesFile === undefined) {
-      delete process.env.NARRATIONLAYER_PROFILES_FILE;
+      delete process.env.SPOKENLAYER_PROFILES_FILE;
     } else {
-      process.env.NARRATIONLAYER_PROFILES_FILE = previousProfilesFile;
+      process.env.SPOKENLAYER_PROFILES_FILE = previousProfilesFile;
     }
     if (previousDataDir === undefined) {
       delete process.env.SPOKENLAYER_DATA_DIR;
@@ -165,9 +165,9 @@ test("Qwen3 profiles can configure a private LoRA adapter path and inference sca
 test("speaker aliases resolve to the latest accepted canonical profile", async () => {
   const dataDir = createTempDir();
   const profileDir = createTempDir();
-  const previousProfilesFile = process.env.NARRATIONLAYER_PROFILES_FILE;
+  const previousProfilesFile = process.env.SPOKENLAYER_PROFILES_FILE;
   const previousDataDir = process.env.SPOKENLAYER_DATA_DIR;
-  const profilesPath = path.join(profileDir, "profiles.local.yaml");
+  const profilesPath = path.join(profileDir, "fixture.yaml");
   writeFileSync(
     profilesPath,
     `profiles:
@@ -200,7 +200,7 @@ test("speaker aliases resolve to the latest accepted canonical profile", async (
       model: qwen3-tts-4bit
 `,
   );
-  process.env.NARRATIONLAYER_PROFILES_FILE = profilesPath;
+  process.env.SPOKENLAYER_PROFILES_FILE = profilesPath;
   process.env.SPOKENLAYER_DATA_DIR = dataDir;
 
   try {
@@ -227,9 +227,9 @@ test("speaker aliases resolve to the latest accepted canonical profile", async (
     expect(explicitJob.renderer).toBe("fake");
   } finally {
     if (previousProfilesFile === undefined) {
-      delete process.env.NARRATIONLAYER_PROFILES_FILE;
+      delete process.env.SPOKENLAYER_PROFILES_FILE;
     } else {
-      process.env.NARRATIONLAYER_PROFILES_FILE = previousProfilesFile;
+      process.env.SPOKENLAYER_PROFILES_FILE = previousProfilesFile;
     }
     if (previousDataDir === undefined) {
       delete process.env.SPOKENLAYER_DATA_DIR;
@@ -243,9 +243,9 @@ test("speaker aliases resolve to the latest accepted canonical profile", async (
 
 test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
   const profileDir = createTempDir();
-  const previousProfilesFile = process.env.NARRATIONLAYER_PROFILES_FILE;
+  const previousProfilesFile = process.env.SPOKENLAYER_PROFILES_FILE;
   const previousReferenceClip = process.env.NARRATIONLAYER_QWEN3_REFERENCE_CLIP;
-  const profilesPath = path.join(profileDir, "profiles.local.yaml");
+  const profilesPath = path.join(profileDir, "fixture.yaml");
   const profileYaml = `profiles:
   - id: theo-c4s
     renderer: voicelayer-qwen3
@@ -265,7 +265,7 @@ test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
       loudness_target_db: -19
 `;
   writeFileSync(profilesPath, profileYaml);
-  process.env.NARRATIONLAYER_PROFILES_FILE = profilesPath;
+  process.env.SPOKENLAYER_PROFILES_FILE = profilesPath;
 
   try {
     const profiles = parseProfilesYaml(profileYaml, profilesPath);
@@ -294,9 +294,9 @@ test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
     });
   } finally {
     if (previousProfilesFile === undefined) {
-      delete process.env.NARRATIONLAYER_PROFILES_FILE;
+      delete process.env.SPOKENLAYER_PROFILES_FILE;
     } else {
-      process.env.NARRATIONLAYER_PROFILES_FILE = previousProfilesFile;
+      process.env.SPOKENLAYER_PROFILES_FILE = previousProfilesFile;
     }
     if (previousReferenceClip === undefined) {
       delete process.env.NARRATIONLAYER_QWEN3_REFERENCE_CLIP;

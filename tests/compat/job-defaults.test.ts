@@ -15,7 +15,7 @@ test("job defaults: gain-only profile uses the default EQ corner", async () => {
     await createJobFromPayload({ job_id: "compat-eq-job", renderer: "voicelayer-qwen3", voice_profile: "compat-eq-default",
       segments: [{ id: "segment", title: "Synthetic EQ", script: "Hello", duration_seconds: 1 }] }, dataDir);
     const result = await withEnv({ PATH: `${wrapperPath}${path.delimiter}${process.env.PATH}`,
-      COMPAT_ARGV: path.join(f.root, "argv.jsonl"), NARRATIONLAYER_PROFILES_FILE: profileFile }, async () => {
+      COMPAT_ARGV: path.join(f.root, "argv.jsonl"), SPOKENLAYER_PROFILES_FILE: profileFile }, async () => {
       const profile = (await loadProfiles(f.root)).find(profile => profile.id === "compat-eq-default");
       expect(profile).toBeDefined();
       const qwen = qwenConfigFromProfile(profile);
