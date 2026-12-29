@@ -500,6 +500,39 @@ test("copied clips keep their transcripts across duplicate names within and betw
   }
 });
 
+for (const reference of ["a-2.wav", "a.wav"]) {
+  test(`generated clip names yield to the reference at ${reference} and other recordings`, async () => {
+    const dir = createTempDir();
+    try {
+      const input = prepareFixture(dir);
+      const audioDir = path.join(input.output_dir, "audio");
+      mkdirSync(audioDir, { recursive: true });
+      input.ref_audio = path.join(audioDir, reference);
+      writeFileSync(input.ref_audio, "reference");
+      const existing = path.join(audioDir, "a-3.wav");
+      writeFileSync(existing, "keep");
+      for (const name of ["one", "two"]) {
+        mkdirSync(path.join(dir, name));
+        writeFileSync(path.join(dir, name, "a.wav"), name);
+      }
+      writeFileSync(input.train_metadata_csv, "one/a.wav|one\ntwo/a.wav|two");
+      const run = await prepareQwen3LoraDataset({ ...input, copy_audio: true });
+
+      expect(await Bun.file(input.ref_audio).text()).toBe("reference");
+      expect(await Bun.file(existing).text()).toBe("keep");
+      const rows = (await Bun.file(run.train_raw_jsonl).text()).trim().split("\n").map(line => JSON.parse(line));
+      expect(rows).toHaveLength(2);
+      expect(rows.map(row => path.basename(row.audio))).toEqual([reference === "a.wav" ? "a-2.wav" : "a.wav", "a-4.wav"]);
+      for (const row of rows) {
+        expect(row.ref_audio).toBe(input.ref_audio);
+        expect(await Bun.file(row.audio).text()).toBe(row.text);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("reusing a run without evaluation rows omits old validation codes", async () => {
   const dir = createTempDir();
   try {
