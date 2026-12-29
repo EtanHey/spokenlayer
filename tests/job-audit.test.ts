@@ -58,3 +58,47 @@ test("duplicate segment IDs fail before artifact paths collide", () => {
     { title: "Second", script: "Two" },
   ] })).toThrow("Duplicate segment");
 });
+
+import { createJobFromPayload, getStatusSummary, renderJob } from "../src/service.js";
+
+function createSample(dir: string, script = "First") {
+  return createJobFromPayload({
+    job_id: "sample", renderer: "external-command", voice_profile: "sample",
+    segments: [{ title: "Intro", script }],
+  }, dir);
+}
+
+function externalRender(dir: string, probe = async () => 1, code = 'require("node:fs").writeFileSync(process.argv[1], "audio")') {
+  return renderJob("sample", dir, { qwen: {}, external: {
+    command: process.execPath, args: ["-e", code, "{output_path}"], audio_duration_probe: probe,
+  } });
+}
+
+async function holdRender(dir: string) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const result = externalRender(dir, async () => {
+    entered.resolve();
+    await release.promise;
+    return 1;
+  });
+  await Promise.race([entered.promise, result.then(() => { throw new Error("missed gate"); })]);
+  return { result, release: release.resolve };
+}
+
+test("replacement job stays queued when an earlier render finishes", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  const held = await holdRender(dir);
+  try {
+    await createSample(dir, "Second");
+  } finally {
+    held.release();
+  }
+  const outcome = await held.result.catch((error: Error) => error);
+  const state = await getStatusSummary("sample", dir);
+  expect(state.status.status).toBe("queued");
+  expect(state.done || state.failed).toBe(false);
+  expect(state.manifest?.segments[0].script).toBe("Second");
+  expect(outcome).toBeInstanceOf(Error);
+});

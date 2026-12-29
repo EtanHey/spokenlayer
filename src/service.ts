@@ -1,5 +1,5 @@
 import type { ExternalCommandConfig, VoiceLayerQwen3Config } from "./core/render-types.js";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { readEnv } from "./core/env.js";
@@ -170,6 +170,24 @@ function payloadHasRenderer(payload: unknown): boolean {
   return typeof payload === "object" && payload !== null && !Array.isArray(payload) && "renderer" in payload;
 }
 
+// MCP handles requests concurrently. Keep replacement and publication ordered,
+// without holding a queue slot while an external renderer runs.
+const updates = new Map<string, Promise<void>>();
+const rendering = new Set<string>();
+
+async function updateJob<T>(key: string, update: () => Promise<T>): Promise<T> {
+  const previous = updates.get(key);
+  const slot = Promise.withResolvers<void>();
+  updates.set(key, slot.promise);
+  try {
+    await previous;
+    return await update();
+  } finally {
+    slot.resolve();
+    if (updates.get(key) === slot.promise) updates.delete(key);
+  }
+}
+
 export async function createJobFromPayload(payload: unknown, dataDir = getDataDir()): Promise<CreatedJobResult> {
   const job = parseNarrationJob(payload);
   const profile = await findProfile(job.voice_profile);
@@ -182,7 +200,7 @@ export async function createJobFromPayload(payload: unknown, dataDir = getDataDi
   if (profile?.id && profile.id !== job.voice_profile) {
     job.voice_profile = profile.id;
   }
-  const { job: savedJob, paths } = await initializeJob(job, dataDir);
+  const { job: savedJob, paths } = await updateJob(pathsForJob(job.job_id, dataDir).jobPath, () => initializeJob(job, dataDir));
   return {
     job_id: savedJob.job_id,
     job_path: paths.jobPath,
@@ -246,12 +264,35 @@ export async function renderJob(
   dataDir = getDataDir(),
   config?: RendererRuntimeConfig,
 ): Promise<RenderJobResult> {
+  const key = pathsForJob(jobId, dataDir).jobPath;
+  if (rendering.has(key)) throw new Error(`Job already rendering: ${jobId}`);
+  rendering.add(key);
+  try {
+    return await renderCurrentJob(jobId, dataDir, config);
+  } finally {
+    rendering.delete(key);
+  }
+}
+
+async function renderCurrentJob(jobId: string, dataDir: string, config?: RendererRuntimeConfig): Promise<RenderJobResult> {
+  const paths = pathsForJob(jobId, dataDir);
+  // initializeJob atomically replaces job.json even for identical payloads.
+  const generation = await updateJob(paths.jobPath, async () => {
+    if (!(await fileExists(paths.jobPath))) throw new Error(`Job not found: ${jobId}`);
+    return stat(paths.jobPath, { bigint: true });
+  });
+  const publish = (write: () => Promise<void>) => updateJob(paths.jobPath, async () => {
+    const current = await stat(paths.jobPath, { bigint: true });
+    if (generation.ino !== current.ino || generation.ctimeNs !== current.ctimeNs) {
+      throw new Error(`Job replaced during rendering: ${jobId}`);
+    }
+    await write();
+  });
   const job = await getJob(jobId, dataDir);
   if (!job) {
     throw new Error(`Job not found: ${jobId}`);
   }
 
-  const paths = pathsForJob(jobId, dataDir);
   const renderConfig = config ?? (await getRendererConfigForVoiceProfile(job.voice_profile));
   const startedAt = new Date().toISOString();
   const manifest: RenderManifest = {
@@ -273,7 +314,7 @@ export async function renderJob(
     progress: { completed_segments: 0, total_segments: job.segments.length },
     errors: [],
   };
-  await writeStatus(jobId, status, dataDir);
+  await publish(() => writeStatus(jobId, status, dataDir));
 
   for (let index = 0; index < job.segments.length; index += 1) {
     const segment = job.segments[index];
@@ -286,7 +327,7 @@ export async function renderJob(
       },
       updated_at: new Date().toISOString(),
     };
-    await writeStatus(jobId, status, dataDir);
+    await publish(() => writeStatus(jobId, status, dataDir));
 
     try {
       let result: RenderManifestSegment;
@@ -331,8 +372,10 @@ export async function renderJob(
         },
         updated_at: new Date().toISOString(),
       };
-      await writeManifest(jobId, manifest, dataDir);
-      await writeStatus(jobId, status, dataDir);
+      await publish(async () => {
+        await writeManifest(jobId, manifest, dataDir);
+        await writeStatus(jobId, status, dataDir);
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const segmentError = `Segment ${segment.id}: ${message}`;
@@ -357,9 +400,11 @@ export async function renderJob(
         updated_at: new Date().toISOString(),
         errors: [...status.errors, segmentError],
       };
-      await writeManifest(jobId, manifest, dataDir);
-      await writeStatus(jobId, status, dataDir);
-      await markFailed(jobId, dataDir);
+      await publish(async () => {
+        await writeManifest(jobId, manifest, dataDir);
+        await writeStatus(jobId, status, dataDir);
+        await markFailed(jobId, dataDir);
+      });
       throw error;
     }
   }
@@ -375,8 +420,10 @@ export async function renderJob(
     current_step: "complete",
     errors: manifest.errors,
   };
-  await writeManifest(jobId, manifest, dataDir);
-  await writeStatus(jobId, finished, dataDir);
-  await markDone(jobId, dataDir);
+  await publish(async () => {
+    await writeManifest(jobId, manifest, dataDir);
+    await writeStatus(jobId, finished, dataDir);
+    await markDone(jobId, dataDir);
+  });
   return { status: finished, manifest };
 }
