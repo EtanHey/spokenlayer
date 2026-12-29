@@ -121,6 +121,11 @@ export function parseBakeoffSpec(raw: unknown): BakeoffPlan {
   }
   const bakeoffId = stableId(nonEmptyString(raw.bakeoff_id) || `bakeoff-${new Date().toISOString().slice(0, 10)}`);
   const candidates = parseCandidates(raw.candidates);
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (seen.has(candidate.id)) throw new Error(`Duplicate candidate ID: ${candidate.id}`);
+    seen.add(candidate.id);
+  }
   const segments = parseSegments(raw.segments);
   return {
     bakeoff_id: bakeoffId,

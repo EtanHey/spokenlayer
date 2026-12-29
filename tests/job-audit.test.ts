@@ -118,3 +118,17 @@ test("rerender clears terminal markers and previous results", async () => {
     await held.result;
   }
 });
+
+import { createBakeoffJobsFromFile } from "../src/bakeoff.js";
+import { listJobIds } from "../src/service.js";
+
+test("bakeoff rejects normalized collisions before creating jobs", async () => {
+  const dir = await scratch();
+  const spec = join(dir, "spec.json");
+  await writeFile(spec, JSON.stringify({
+    candidates: [{ id: "Host A", voice_profile: "first" }, { id: "host-a", voice_profile: "second" }],
+    segments: [{ title: "Intro", script: "Hello" }],
+  }));
+  await expect(createBakeoffJobsFromFile(spec, dir)).rejects.toThrow("Duplicate candidate");
+  expect(await listJobIds(dir)).toEqual([]);
+});
