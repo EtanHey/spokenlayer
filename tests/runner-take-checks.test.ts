@@ -1,5 +1,6 @@
 import { spawnChecked } from "./support/spawn.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -68,6 +69,50 @@ test("legacy rate proof: an unqualified cache entry hits at its WAV rate", async
       expect((await readFile(args.output)).readUInt32LE(24)).toBe(sampleRate);
       expect(f.calls()).toBe(calls);
     }
+  } finally { await f.close(); }
+});
+
+test("legacy migration without hard links copies exclusively and keeps newer takes", async () => {
+  const f = await fixture(0);
+  const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+  try {
+    const args = { ...f.args, cacheDir: path.join(f.dir, "rates"), takeChecks: undefined };
+    const low = { ...args, sampleRate: 16000 };
+    const first = await renderLocalTts(low);
+    const old = await readFile(args.output);
+    const base = (await renderLocalTts({ ...args, cache: false })).cacheKey;
+    const legacy = path.join(args.cacheDir, `${base}.wav`);
+    const current = path.join(args.cacheDir, `${first.cacheKey}.wav`);
+    await rename(current, legacy);
+    const copy = fs.copyFile;
+    const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
+      if (to === current) throw Object.assign(new Error("read only"), { code: "EROFS" });
+      return copy(from, to, mode);
+    });
+    try {
+      const hit = await renderLocalTts(low);
+      expect(hit).toMatchObject({ kind: "cache-hit", cachePath: legacy });
+      expect(await readFile(args.output)).toEqual(old);
+    } finally { copies.mockRestore(); }
+    expect((await renderLocalTts(low)).kind).toBe("cache-hit");
+    expect(links).toHaveBeenCalled();
+    expect(await readFile(current)).toEqual(old);
+    const newer = Buffer.from(old);
+    newer[newer.length - 1] ^= 1;
+    await writeFile(current, newer);
+    expect((await renderLocalTts(args)).kind).toBe("rendered");
+    expect(await readFile(current)).toEqual(newer);
+  } finally { links.mockRestore(); await f.close(); }
+});
+
+test("unchecked opaque legacy bytes still hit at the default rate", async () => {
+  const f = await fixture(0);
+  try {
+    const args = { ...f.args, takeChecks: undefined };
+    const { cacheKey } = await renderLocalTts(args);
+    await writeFile(path.join(args.cacheDir, `${cacheKey}.wav`), "frozen-wave");
+    expect((await renderLocalTts(args)).kind).toBe("cache-hit");
+    expect(await readFile(args.output, "utf8")).toBe("frozen-wave");
   } finally { await f.close(); }
 });
 
