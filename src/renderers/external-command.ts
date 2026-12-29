@@ -122,44 +122,61 @@ async function runCommand(
 }
 
 const FINISHED = ".spokenlayer-take-finished";
+type Take = { dir: string; identity: string };
+
+function externalRoot(artifactsDir: string, segmentId: string): string {
+  return path.join(resolveWithinRoot(artifactsDir, "segments", segmentId), "external");
+}
+
+async function takeIdentity(dir: string): Promise<string | undefined> {
+  const info = await lstat(dir, { bigint: true });
+  if (!info.isDirectory() || info.ino === 0n) return;
+  // An old inode-only marker could have been issued to a copy at finish.
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+}
 
 // A partial manifest can disappear and then be published again by another process.
 // Only collect takes whose owner had already stopped publishing before our render.
 export class ExternalTakes {
-  private created: string[] = [];
-  private retired: Array<{ dir: string; inode: bigint }> = [];
+  private created: Take[] = [];
+  private retired: Take[] = [];
 
   async track(artifactsDir: string, segmentId: string, take: string) {
+    const identity = await takeIdentity(take);
+    if (!identity) return;
     const jobDir = await realpath(path.dirname(artifactsDir));
-    const root = path.join(jobDir, path.basename(artifactsDir), "segments", segmentId);
-    if (await realpath(take) !== path.join(root, path.basename(take))) return;
-    this.created.push(path.join(root, path.basename(take)));
+    const root = externalRoot(path.join(jobDir, path.basename(artifactsDir)), segmentId);
+    const dir = path.join(root, path.basename(take));
+    if (await realpath(take) !== dir) return;
+    this.created.push({ dir, identity });
     for (const entry of await readdir(root, { withFileTypes: true })) {
       if (!entry.isDirectory() || !/^take-[a-zA-Z0-9]{6}$/.test(entry.name)) continue;
       const dir = path.join(root, entry.name);
       const marker = await lstat(path.join(dir, FINISHED)).catch(() => null);
-      if (marker?.isFile()) this.retired.push({ dir, inode: (await lstat(dir, { bigint: true })).ino });
+      if (!marker?.isFile()) continue;
+      const previous = await takeIdentity(dir);
+      if (previous) this.retired.push({ dir, identity: previous });
     }
   }
 
   async finish(published: boolean) {
     // No later publication by this job can refer to these takes. Cleanup is best
     // effort and must never turn a successful render into a failure.
-    for (const dir of this.created) {
+    for (const { dir, identity } of this.created) {
       if (await realpath(dir).catch(() => null) !== dir) continue;
-      const take = await lstat(dir, { bigint: true }).catch(() => null);
-      if (take) await writeFile(path.join(dir, FINISHED), String(take.ino), { flag: "wx" }).catch(() => {});
+      if (await takeIdentity(dir).catch(() => null) !== identity) continue;
+      await writeFile(path.join(dir, FINISHED), identity, { flag: "wx" }).catch(() => {});
     }
     if (!published) return;
-    for (const { dir, inode } of this.retired) {
+    for (const { dir, identity } of this.retired) {
       try {
         if (await realpath(dir) !== dir) continue;
         const marker = path.join(dir, FINISHED);
-        if ((await lstat(dir, { bigint: true })).ino !== inode) continue;
-        // A copied take also carries the marker, but has its own directory inode.
-        if (!(await lstat(marker)).isFile() || await readFile(marker, "utf8") !== String(inode)) continue;
+        if (!(await lstat(marker)).isFile() || await readFile(marker, "utf8") !== identity) continue;
+        if (await takeIdentity(dir) !== identity) continue;
         // Only one concurrent collector can claim this directory.
         await unlink(marker);
+        if (await takeIdentity(dir) !== identity) continue;
         // Retiring a take removes everything in its folder, including user-added files.
         await rm(dir, { recursive: true });
       } catch {
@@ -180,11 +197,15 @@ export async function renderSegment(
   }
 
   const normalizedScript = normalizeForSpeech(segment.script);
-  let artifactsRoot = resolveWithinRoot(options.artifactsDir, "segments", segmentId);
+  let artifactsRoot = externalRoot(options.artifactsDir, segmentId);
   const outputExt = safeOutputExt(config.output_ext);
-  await mkdir(artifactsRoot, { recursive: true });
-  // Keep previous takes and their sidecars together. A rerun must supply its own output.
-  if (await fileExists(resolveWithinRoot(artifactsRoot, `${segmentId}.${outputExt}`))) {
+  // Only the attempt that creates this directory may use it directly. Even an
+  // empty directory can have a timed-out writer, so retries get their own take.
+  await mkdir(path.dirname(artifactsRoot), { recursive: true });
+  try {
+    await mkdir(artifactsRoot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     artifactsRoot = await mkdtemp(resolveWithinRoot(artifactsRoot, "take-"));
     await options.takes?.track(options.artifactsDir, segmentId, artifactsRoot).catch(() => {});
   }

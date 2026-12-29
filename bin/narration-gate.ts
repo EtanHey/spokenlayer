@@ -30,11 +30,13 @@
  *     [--expert-prefix c --host-prefix c --expert-suffix a --host-suffix q]
  */
 
-import { readFile, readdir, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
 
 import { detectSilences, type DetectedSilence } from "../src/audio.js";
+import { resolveWithinRoot } from "../src/path-safety.js";
+import type { RenderManifest } from "../src/schema.js";
 import {
   TERM_MAP,
   buildTermRegExp,
@@ -566,8 +568,69 @@ async function loadScriptMap(jobDir: string): Promise<Map<string, string>> {
   return map;
 }
 
+class ManifestError extends Error {}
+
+// A dangling manifest link is a broken manifest. Only absence permits a scan.
+async function hasEntry(file: string): Promise<boolean> {
+  try {
+    await lstat(file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw new ManifestError(`Cannot check ${file}.`);
+  }
+}
+
+async function manifestFile(root: string, file: string, label: string): Promise<string> {
+  if (typeof file !== "string" || !file.trim()) {
+    throw new ManifestError(`${label} is missing a file path.`);
+  }
+  const target = await realpath(path.resolve(root, file)).catch(() => null);
+  if (!target) throw new ManifestError(`${label} names a missing or unreadable file (${file}).`);
+  try {
+    resolveWithinRoot(root, target);
+  } catch {
+    throw new ManifestError(`${label} points outside the job folder (${file}).`);
+  }
+  if (!(await stat(target).catch(() => null))?.isFile()) {
+    throw new ManifestError(`${label} must name a regular file (${file}).`);
+  }
+  return target;
+}
+
+async function manifestSegments(jobDir: string, scripts: Map<string, string>): Promise<SegmentArtifact[]> {
+  const root = await realpath(jobDir);
+  const file = await manifestFile(root, "manifest.json", "manifest.json");
+  let manifest: RenderManifest;
+  try {
+    manifest = JSON.parse(await readFile(file, "utf8"));
+  } catch {
+    throw new ManifestError(`Cannot read ${file} as JSON.`);
+  }
+  if (!Array.isArray(manifest?.segments)) throw new ManifestError("manifest.json needs a segments array.");
+  const segments: SegmentArtifact[] = [];
+  for (const segment of manifest.segments) {
+    if (typeof segment?.id !== "string" || !segment.id) {
+      throw new ManifestError("A segment in manifest.json is missing its ID.");
+    }
+    const label = `manifest.json segment ${segment.id}`;
+    const audio = await manifestFile(root, segment.audio_path, `${label} audio_path`);
+    const words = await manifestFile(root, segment.words_path, `${label} words_path`);
+    const spoken = path.resolve(root, `${segment.audio_path}.spoken.txt`);
+    segments.push({
+      id: segment.id,
+      dir: path.dirname(audio),
+      mp3Path: audio,
+      wordsPath: words,
+      spokenTxtPath: await hasEntry(spoken) ? await manifestFile(root, spoken, `${label} spoken text`) : undefined,
+      script: scripts.get(segment.id),
+    });
+  }
+  return segments;
+}
+
 /**
- * Find segment artifact dirs under a job. Supports both
+ * Use the published take for a job. Loose folders without a manifest support both
  *   <job>/segments/<id>/<id>.mp3   and
  *   <job>/artifacts/segments/<id>/<id>.mp3
  * Each segment surfaces its mp3, words.json, `<output>.spoken.txt` sidecar, and
@@ -575,6 +638,9 @@ async function loadScriptMap(jobDir: string): Promise<Map<string, string>> {
  */
 async function findSegments(jobDir: string): Promise<SegmentArtifact[]> {
   const scriptMap = await loadScriptMap(jobDir);
+  if (await hasEntry(path.join(jobDir, "manifest.json"))) {
+    return manifestSegments(jobDir, scriptMap);
+  }
   const candidates = [
     path.join(jobDir, "segments"),
     path.join(jobDir, "artifacts", "segments"),
@@ -1834,13 +1900,18 @@ export async function runGate(args: GateArgs): Promise<CheckResult[]> {
   results.push(checkDisplay(html, scriptText));
 
   if (args.job) {
-    const segments = await findSegments(path.resolve(args.job));
-    results.push(await checkSpectral(segments, args));
-    results.push(await checkWpm(segments, args));
-    results.push(await checkBreathing(segments, args));
-    results.push(await checkPronunciation(segments, args));
-    results.push(await checkStutter(segments, args));
-    results.push(await checkTiming(segments, args));
+    try {
+      const segments = await findSegments(path.resolve(args.job));
+      results.push(await checkSpectral(segments, args));
+      results.push(await checkWpm(segments, args));
+      results.push(await checkBreathing(segments, args));
+      results.push(await checkPronunciation(segments, args));
+      results.push(await checkStutter(segments, args));
+      results.push(await checkTiming(segments, args));
+    } catch (error) {
+      if (!(error instanceof ManifestError)) throw error;
+      results.push({ name: "JOB MANIFEST", status: "FAIL", lines: [error.message] });
+    }
   } else {
     results.push({
       name: TONE_CHECK_NAME,

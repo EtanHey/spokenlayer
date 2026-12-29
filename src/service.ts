@@ -1,10 +1,12 @@
 import type { ExternalCommandConfig, VoiceLayerQwen3Config } from "./core/render-types.js";
-import { readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { readEnv } from "./core/env.js";
+import { resolveWithinRoot } from "./path-safety.js";
 
 import {
+  ensureDirectory,
   fileExists,
   getAllJobIds,
   getDataDir,
@@ -176,6 +178,24 @@ const updates = new Map<string, Promise<void>>();
 type JobGeneration = { ino: bigint; ctimeNs: bigint };
 const rendering = new Map<string, JobGeneration>();
 
+async function directoryKey(dir: string) {
+  const { dev, ino } = await stat(dir, { bigint: true });
+  return `${dev}:${ino}`;
+}
+
+// The directory survives job.json replacement. Different spellings can name
+// one directory, while on a case-sensitive volume they can name distinct jobs.
+async function jobKey(jobId: string, dataDir: string, operation: "create" | "status" | "read" = "read") {
+  const { jobDir } = pathsForJob(jobId, dataDir);
+  if (operation === "create") await ensureDirectory(jobDir);
+  try {
+    return await directoryKey(jobDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw new Error(operation === "status" ? `Status not found for job: ${jobId}` : `Job not found: ${jobId}`);
+  }
+}
+
 function sameGeneration(a: JobGeneration, b: JobGeneration): boolean {
   return a.ino === b.ino && a.ctimeNs === b.ctimeNs;
 }
@@ -205,7 +225,8 @@ export async function createJobFromPayload(payload: unknown, dataDir = getDataDi
   if (profile?.id && profile.id !== job.voice_profile) {
     job.voice_profile = profile.id;
   }
-  const { job: savedJob, paths } = await updateJob(pathsForJob(job.job_id, dataDir).jobPath, () => initializeJob(job, dataDir));
+  const key = await jobKey(job.job_id, dataDir, "create");
+  const { job: savedJob, paths } = await updateJob(key, () => initializeJob(job, dataDir));
   return {
     job_id: savedJob.job_id,
     job_path: paths.jobPath,
@@ -220,7 +241,7 @@ export async function createJobFromFile(jobFilePath: string, dataDir = getDataDi
 }
 
 export async function getStatusSummary(jobId: string, dataDir = getDataDir()): Promise<StatusSummary> {
-  return updateJob(pathsForJob(jobId, dataDir).jobPath, () => readStatusSummary(jobId, dataDir));
+  return updateJob(await jobKey(jobId, dataDir, "status"), () => readStatusSummary(jobId, dataDir));
 }
 
 async function readStatusSummary(jobId: string, dataDir: string): Promise<StatusSummary> {
@@ -240,6 +261,10 @@ async function readStatusSummary(jobId: string, dataDir: string): Promise<Status
 }
 
 export async function getJobResult(jobId: string, dataDir = getDataDir()) {
+  return updateJob(await jobKey(jobId, dataDir), () => readJobResult(jobId, dataDir));
+}
+
+async function readJobResult(jobId: string, dataDir: string) {
   const job = await getJob(jobId, dataDir);
   if (!job) {
     throw new Error(`Job not found: ${jobId}`);
@@ -273,11 +298,12 @@ export async function renderJob(
   dataDir = getDataDir(),
   config?: RendererRuntimeConfig,
 ): Promise<RenderJobResult> {
-  const key = pathsForJob(jobId, dataDir).jobPath;
+  const key = await jobKey(jobId, dataDir);
+  const { jobPath } = pathsForJob(jobId, dataDir);
   // initializeJob atomically replaces job.json even for identical payloads.
   const generation = await updateJob(key, async () => {
-    if (!(await fileExists(key))) throw new Error(`Job not found: ${jobId}`);
-    const current = await stat(key, { bigint: true });
+    if (!(await fileExists(jobPath))) throw new Error(`Job not found: ${jobId}`);
+    const current = await stat(jobPath, { bigint: true });
     const active = rendering.get(key);
     if (active) {
       if (!sameGeneration(active, current)) {
@@ -291,7 +317,7 @@ export async function renderJob(
   const takes = new ExternalTakes();
   let published = false;
   try {
-    const result = await renderCurrentJob(jobId, dataDir, generation, takes, config);
+    const result = await renderCurrentJob(jobId, dataDir, key, generation, takes, config);
     published = true;
     return result;
   } finally {
@@ -303,12 +329,13 @@ export async function renderJob(
 async function renderCurrentJob(
   jobId: string,
   dataDir: string,
+  key: string,
   generation: JobGeneration,
   takes: ExternalTakes,
   config?: RendererRuntimeConfig,
 ): Promise<RenderJobResult> {
   const paths = pathsForJob(jobId, dataDir);
-  const publish = (write: () => Promise<void>) => updateJob(paths.jobPath, async () => {
+  const publish = (write: () => Promise<void>) => updateJob(key, async () => {
     const current = await stat(paths.jobPath, { bigint: true });
     if (!sameGeneration(generation, current)) {
       throw new Error(`Job replaced during rendering: ${jobId}`);
@@ -348,6 +375,7 @@ async function renderCurrentJob(
     await writeStatus(jobId, status, dataDir);
   });
 
+  const renderedFolders = new Set<string>();
   for (let index = 0; index < job.segments.length; index += 1) {
     const segment = job.segments[index];
     status = {
@@ -362,10 +390,20 @@ async function renderCurrentJob(
     await publish(() => writeStatus(jobId, status, dataDir));
 
     try {
+      // Keep the authored ID and the usual layout unless the volume maps this
+      // segment to an earlier one's folder. Isolate all files, including chunks.
+      const segmentDir = resolveWithinRoot(manifest.artifacts_dir, "segments", segment.id);
+      await ensureDirectory(segmentDir);
+      const folder = await directoryKey(segmentDir);
+      const artifactsDir = renderedFolders.has(folder)
+        ? await mkdtemp(path.join(manifest.artifacts_dir, "variant-"))
+        : manifest.artifacts_dir;
+      renderedFolders.add(folder);
+
       let result: RenderManifestSegment;
       if (job.renderer === "fake") {
         result = await renderFakeSegment(segment.id, segment, job, {
-          artifactsDir: manifest.artifacts_dir,
+          artifactsDir,
           dataDir,
         });
       } else if (job.renderer === "voicelayer-qwen3") {
@@ -373,7 +411,7 @@ async function renderCurrentJob(
           segment.id,
           segment,
           {
-            artifactsDir: manifest.artifacts_dir,
+            artifactsDir,
             dataDir,
             jobId: job.job_id,
             voiceProfile: job.voice_profile,
@@ -386,7 +424,7 @@ async function renderCurrentJob(
           segment,
           {
             takes,
-            artifactsDir: manifest.artifacts_dir,
+            artifactsDir,
             dataDir,
             jobId: job.job_id,
             voiceProfile: job.voice_profile,

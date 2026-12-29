@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnChecked } from "./support/spawn.js";
@@ -27,6 +27,7 @@ import {
   type TimingWord,
 } from "../bin/narration-gate.js";
 import type { DetectedSilence } from "../src/audio.js";
+import { createJobFromPayload, renderJob } from "../src/service.js";
 
 // TONE anchor = the --tone-anchor clip, measured as loudness-invariant
 // TILT = hp_mean − body_mean. BODY/CONSISTENCY anchor = the reference take.
@@ -756,6 +757,134 @@ test("normalizeStutterToken strips edge punctuation, lowercases, keeps inner hyp
   expect(normalizeStutterToken("This.")).toBe("this");
   expect(normalizeStutterToken("st-")).toBe("st");
   expect(normalizeStutterToken("one-line")).toBe("one-line");
+});
+
+// ---- Job artifact discovery ------------------------------------------------
+
+async function externalGateJob(root: string) {
+  const segments = [
+    { id: "c1a", title: "Answer", script: "We triage each case. Then we call back." },
+    { id: "c1q", title: "Question", script: "How do teams decide which call comes first?" },
+  ];
+  const created = await createJobFromPayload({
+    job_id: "episode", renderer: "external-command", voice_profile: "sample", segments,
+  }, root);
+  const job = path.dirname(created.job_path);
+  const html = path.join(root, "display.html");
+  await writeFile(html, tinyHtml(segments.map(s => s.script).join(" "), []));
+  // Same two bursts with an internal breath. Eight words in 1 s race past
+  // the speed limit, while eight words in 3 s fit both speakers' bands.
+  const clip = (seconds: number) => path.join(root, `clip-${seconds}.mp3`);
+  for (const seconds of [1, 3]) {
+    const audio = spawnChecked(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+      `sine=frequency=6000:duration=${seconds}`, "-af", "volume=0:enable='between(t,0.2,0.8)'",
+      clip(seconds)], { timeout: 3000 });
+    expect(audio.exitCode).toBe(0);
+  }
+  const render = (expertSeconds: number) => renderJob("episode", root, { qwen: {}, external: {
+    command: process.execPath, output_ext: "mp3",
+    args: ["-e", `
+      const fs = require("node:fs");
+      const [id, output, script, expert, host] = process.argv.slice(1);
+      fs.copyFileSync(id === "c1a" ? expert : host, output);
+      fs.writeFileSync(output + ".spoken.txt", script);
+    `, "{segment_id}", "{output_path}", "{script}", clip(expertSeconds), clip(3)],
+  } });
+  return { render, job, check: () => runGate(parseArgs(["--html", html, "--job", job])) };
+}
+
+test("job manifest exposes a too-fast first external render to every gate check", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "gate-first-"));
+  try {
+    const { render, check } = await externalGateJob(root);
+    await render(1);
+    const results = await check();
+    const speed = results.find(r => r.name.startsWith("EXPERT SPEED"));
+    expect(speed?.status).toBe("FAIL");
+    expect(speed?.lines.join(" ")).toContain("Expert too FAST");
+    expect(results.filter(r => r !== speed).map(r => r.status)).toEqual(Array(6).fill("PASS"));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("job manifest selects the rerender's audio, words and sidecar over older takes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "gate-retry-"));
+  try {
+    const { render, job, check } = await externalGateJob(root);
+    const first = (await render(1)).manifest;
+    // Simulate the loose files left by a job rendered before the layout change.
+    for (const segment of first.segments) {
+      const dir = path.join(job, "artifacts", "segments", segment.id);
+      await copyFile(segment.audio_path, path.join(dir, `${segment.id}.mp3`));
+      await copyFile(segment.words_path, path.join(dir, "words.json"));
+      await writeFile(`${segment.audio_path}.spoken.txt`, "Wrong take.");
+    }
+    const next = (await render(3)).manifest;
+    expect(next.segments[0].audio_path).not.toBe(first.segments[0].audio_path);
+    const results = await check();
+    expect(results.find(r => r.name.startsWith("EXPERT SPEED"))?.status).toBe("PASS");
+    expect(results.map(r => r.status)).toEqual(Array(7).fill("PASS"));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("job manifest follows a relative WAV path and a separately named timing file", async () => {
+  const job = await mkdtemp(path.join(os.tmpdir(), "gate-relative-"));
+  try {
+    const html = path.join(job, "display.html");
+    await writeFile(html, tinyHtml("Hello moon", []));
+    await writeFile(path.join(job, "job.json"), JSON.stringify({ segments: [{ id: "c1q", script: "Hello moon" }] }));
+    const dir = path.join("artifacts", "variant-example", "segments", "c1q");
+    await mkdir(path.join(job, dir), { recursive: true });
+    const segment = { id: "c1q", audio_path: path.join(dir, "clip.wav"), words_path: "current.json" };
+    const audio = spawnChecked(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+      "-t", "1", path.join(job, segment.audio_path)], { timeout: 3000 });
+    expect(audio.exitCode).toBe(0);
+    await writeFile(path.join(job, segment.words_path), JSON.stringify([
+      { word: "Hello", start: 0, end: 0.5 }, { word: "moon", start: 0.5, end: 1 },
+    ]));
+    await writeFile(path.join(job, "manifest.json"), JSON.stringify({ segments: [segment] }));
+    const results = await runGate(parseArgs(["--html", html, "--job", job]));
+    expect(results.find(r => r.name.startsWith("TIMING"))?.status).toBe("PASS");
+  } finally { await rm(job, { recursive: true, force: true }); }
+});
+
+for (const field of ["audio_path", "words_path"] as const) {
+  test.each(["missing", "outside", "symlink"])("job manifest rejects %s " + field, async (problem) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "gate-path-"));
+    try {
+      const job = path.join(root, "job");
+      const html = path.join(root, "display.html");
+      await mkdir(job);
+      await writeFile(html, tinyHtml("Hello moon", []));
+      const segment = { id: "c1a", audio_path: "clip.wav", words_path: "words.json" };
+      await writeFile(path.join(job, segment.audio_path), "audio");
+      await writeFile(path.join(job, segment.words_path), "[]");
+      const outside = path.join(root, "job-copy");
+      await writeFile(outside, "unrelated");
+      await symlink(outside, path.join(job, "link"));
+      segment[field] = problem === "outside" ? outside : problem === "symlink" ? "link" : "absent";
+      await writeFile(path.join(job, "manifest.json"), JSON.stringify({ segments: [segment] }));
+      const results = await runGate(parseArgs(["--html", html, "--job", job]));
+      const failure = results.find(r => r.status === "FAIL");
+      expect(failure).toBeDefined();
+      expect(failure?.lines.join(" ")).toContain("c1a");
+      expect(failure?.lines.join(" ")).toContain(field);
+      expect(failure?.lines.join(" ")).toContain(problem === "missing" ? "missing" : "outside");
+      expect(results.some(r => r.status === "SKIPPED")).toBe(false);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+}
+
+test("a broken job manifest cannot silently fall back to a folder scan", async () => {
+  const job = await mkdtemp(path.join(os.tmpdir(), "gate-invalid-"));
+  try {
+    const html = path.join(job, "display.html");
+    await writeFile(html, tinyHtml("Hello moon", []));
+    await writeFile(path.join(job, "manifest.json"), "{");
+    const results = await runGate(parseArgs(["--html", html, "--job", job]));
+    const failure = results.find(r => r.status === "FAIL");
+    expect(failure).toBeDefined();
+    expect(failure?.lines.join(" ")).toContain("manifest.json");
+  } finally { await rm(job, { recursive: true, force: true }); }
 });
 
 // ---- Check F: TIMING (decideTiming / anti-drift) ---------------------------
