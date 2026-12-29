@@ -279,6 +279,7 @@ async function writeJsonlFromMetadata(args: {
   refAudio: string;
   outputPath: string;
   outputAudioDir?: string;
+  copiedNames: Set<string>;
   skipped: Qwen3LoraSkippedRow[];
 }): Promise<number> {
   const rows = parseMetadata(
@@ -302,7 +303,14 @@ async function writeJsonlFromMetadata(args: {
     let audioPath = sourceAudio;
     if (args.outputAudioDir) {
       await mkdir(args.outputAudioDir, { recursive: true });
-      audioPath = path.join(args.outputAudioDir, path.basename(row.audio_file));
+      const { base, name, ext } = path.parse(sourceAudio);
+      let filename = base;
+      // Both splits share one folder, including on case-insensitive volumes.
+      for (let suffix = 2; args.copiedNames.has(filename.normalize().toLowerCase()); suffix++) {
+        filename = `${name}-${suffix}${ext}`;
+      }
+      args.copiedNames.add(filename.normalize().toLowerCase());
+      audioPath = path.join(args.outputAudioDir, filename);
       await copyFile(sourceAudio, audioPath, constants.COPYFILE_FICLONE).catch(
         () => copyFile(sourceAudio, audioPath),
       );
@@ -451,7 +459,7 @@ function parseTrailingJsonObject(content: string): unknown {
   for (
     let start = trimmed.lastIndexOf("{");
     start >= 0;
-    start = trimmed.lastIndexOf("{", start - 1)
+    start = start === 0 ? -1 : trimmed.lastIndexOf("{", start - 1)
   ) {
     try {
       return JSON.parse(trimmed.slice(start));
@@ -722,8 +730,8 @@ export function normalizeQwen3LoraPrepareInput(
     torch_dtype: optionalString(raw, "torch_dtype"),
     lora_rank: optionalPositiveNumber(raw, "lora_rank"),
     lora_alpha: optionalPositiveNumber(raw, "lora_alpha"),
-    lora_dropout: optionalPositiveNumber(raw, "lora_dropout"),
-    lora_scale: optionalPositiveNumber(raw, "lora_scale"),
+    lora_dropout: raw.lora_dropout === 0 ? 0 : optionalPositiveNumber(raw, "lora_dropout"),
+    lora_scale: raw.lora_scale === 0 ? 0 : optionalPositiveNumber(raw, "lora_scale"),
   };
 }
 
@@ -778,12 +786,14 @@ export async function prepareQwen3LoraDataset(
     ? path.join(outputDir, "audio")
     : undefined;
   const skipped: Qwen3LoraSkippedRow[] = [];
+  const copiedNames = new Set<string>();
   const trainCount = await writeJsonlFromMetadata({
     metadataPath: trainMetadata,
     clipsDir,
     refAudio,
     outputPath: trainRawJsonl,
     outputAudioDir: audioOutDir,
+    copiedNames,
     skipped,
   });
   const evalCount = evalMetadata
@@ -793,6 +803,7 @@ export async function prepareQwen3LoraDataset(
         refAudio,
         outputPath: evalRawJsonl,
         outputAudioDir: audioOutDir,
+        copiedNames,
         skipped,
       })
     : 0;
@@ -894,9 +905,9 @@ LORA_ALPHA="\${LORA_ALPHA:-${loraAlpha}}"
 LORA_DROPOUT="\${LORA_DROPOUT:-${loraDropout}}"
 LORA_BIAS="\${LORA_BIAS:-none}"
 LORA_TARGET_MODULES="\${LORA_TARGET_MODULES:-q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj}"
-VAL_ARGS=()
-if [[ -s "$VAL_JSONL" ]]; then
-  VAL_ARGS=(--val_jsonl "$VAL_JSONL")
+set --
+if [[ -s "$VAL_RAW_JSONL" && -s "$VAL_JSONL" ]]; then
+  set -- --val_jsonl "$VAL_JSONL"
 fi
 
 "$PYTHON_BIN" "$QWEN_DIR/finetuning/sft_12hz_lora.py" \\
@@ -917,7 +928,7 @@ fi
   --lora_dropout "$LORA_DROPOUT" \\
   --lora_bias "$LORA_BIAS" \\
   --lora_target_modules "$LORA_TARGET_MODULES" \\
-  "\${VAL_ARGS[@]}"
+  "$@"
 `,
     "utf8",
   );

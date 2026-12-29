@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import {
   preflightQwen3LoraRun,
   prepareQwen3LoraDataset,
+  prepareQwen3LoraDatasetFromFile,
 } from "../src/qwen3-lora.js";
 
 function createTempDir(): string {
@@ -422,5 +423,115 @@ test("Qwen3 LoRA preflight asserts upstream label-shift and text_projection fixe
     ).toBe("pass");
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function prepareFixture(dir: string) {
+  const input = {
+    train_metadata_csv: path.join(dir, "train.csv"),
+    clips_dir: dir,
+    ref_audio: path.join(dir, "ref.wav"),
+    output_dir: path.join(dir, "run"),
+    python_bin: path.join(dir, "probe"),
+    qwen_dir: dir,
+  };
+  writeFileSync(input.ref_audio, "reference");
+  writeFileSync(path.join(dir, "clip.wav"), "clip");
+  writeFileSync(input.train_metadata_csv, "clip.wav|clip");
+  return input;
+}
+
+test("LoRA file config preserves explicit zero dropout and scale", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    const config = path.join(dir, "config.json");
+    writeFileSync(config, JSON.stringify({ ...input, lora_dropout: 0, lora_scale: 0 }));
+    await prepareQwen3LoraDatasetFromFile(config);
+    const lines = (await Bun.file(path.join(input.output_dir, "qwen3-lora.env")).text()).split("\n");
+    expect(lines.filter(line => /^LORA_(DROPOUT|SCALE)=/.test(line))).toEqual([
+      "LORA_DROPOUT=0",
+      "LORA_SCALE=0",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("copied clips keep their transcripts across duplicate names within and between splits", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    for (const name of ["first", "second", "eval"]) {
+      mkdirSync(path.join(dir, name));
+      writeFileSync(path.join(dir, name, "001.wav"), name);
+    }
+    writeFileSync(input.train_metadata_csv, "first/001.wav|first\nsecond/001.wav|second\nclip.wav|clip");
+    const evalPath = path.join(dir, "eval.csv");
+    writeFileSync(evalPath, "eval/001.wav|eval");
+    const run = await prepareQwen3LoraDataset({
+      ...input, copy_audio: true, eval_metadata_csv: evalPath,
+    });
+    const contents = [];
+    for (const file of [run.train_raw_jsonl, run.eval_raw_jsonl]) {
+      for (const line of (await Bun.file(file).text()).trim().split("\n")) {
+        const { audio, text } = JSON.parse(line);
+        expect(path.dirname(audio)).toBe(path.join(input.output_dir, "audio"));
+        if (text === "clip") expect(path.basename(audio)).toBe("clip.wav");
+        contents.push([text, await Bun.file(audio).text()]);
+      }
+    }
+    expect(contents).toEqual(["first", "second", "clip", "eval"].map(name => [name, name]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reusing a run without evaluation rows omits old validation codes", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    writeFileSync(input.python_bin, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+    const evalPath = path.join(dir, "eval.csv");
+    writeFileSync(evalPath, "clip.wav|validation");
+    await prepareQwen3LoraDataset({ ...input, eval_metadata_csv: evalPath });
+    const codes = path.join(input.output_dir, "val_with_codes.jsonl");
+    writeFileSync(codes, "{}\n");
+    const script = path.join(input.output_dir, "train-qwen3-lora.sh");
+    const args = async () => (await Bun.$`bash ${script}`.quiet().text()).split("\n");
+    expect(await args()).toContain("--val_jsonl");
+    await prepareQwen3LoraDataset(input);
+    expect(await args()).not.toContain("--val_jsonl");
+    writeFileSync(evalPath, "missing.wav|missing");
+    await prepareQwen3LoraDataset({ ...input, eval_metadata_csv: evalPath });
+    expect(await args()).not.toContain("--val_jsonl");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preflight terminates when a successful probe logs after its JSON", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    writeFileSync(input.python_bin, '#!/bin/sh\necho \'{"missing":[]}\'\necho shutdown\n', { mode: 0o755 });
+    await prepareQwen3LoraDataset(input);
+    // Isolate the synchronous parser so a loop cannot block the test timeout.
+    const child = Bun.spawn([
+      process.execPath, path.resolve(import.meta.dir, "../src/cli.ts"),
+      "qwen3-lora-preflight", input.output_dir, "--json",
+    ], { stdout: "pipe" });
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 2000);
+    try {
+      const output = await new Response(child.stdout).text();
+      expect(await child.exited).toBe(0);
+      expect(JSON.parse(output).checks).toContainEqual(expect.objectContaining({
+        id: "runtime.python", status: "fail", detail: expect.stringContaining("non-JSON"),
+      }));
+    } finally {
+      clearTimeout(deadline);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
