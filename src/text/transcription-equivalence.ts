@@ -15,7 +15,7 @@ const SPELLINGS: Readonly<Record<string, string>> = Object.fromEntries([
 ]);
 
 export function transcriptionSpelling(word: string): string {
-  return SPELLINGS[word] ?? word;
+  return Object.hasOwn(SPELLINGS, word) ? SPELLINGS[word] : word;
 }
 
 // Units and signs: every currency symbol, percent, comparison and the U+2212 minus. Each is its own
@@ -101,8 +101,8 @@ function cardinal(tokens: readonly string[]): number | null {
   }
   let total = 0, start = 0, previousScale = Infinity;
   for (let i = 0; i < tokens.length; i++) {
+    if (!Object.hasOwn(SCALES, tokens[i])) continue;
     const scale = SCALES[tokens[i]];
-    if (scale === undefined) continue;
     const group = tokens.slice(start, i);
     const value = group.length === 1 && group[0] === "a" ? 1 : underThousand(group);
     if (scale >= previousScale || value === null || value === 0) return null;
@@ -132,7 +132,7 @@ function ordinal(tokens: readonly string[]): number | null {
   }
   const small = ORDINALS.indexOf(last), tens = ORDINAL_TENS.indexOf(last);
   const replacement = small >= 0 ? SMALL[small] : tens >= 0 ? TENS[tens]
-    : ORDINAL_SCALES[last];
+    : Object.hasOwn(ORDINAL_SCALES, last) ? ORDINAL_SCALES[last] : undefined;
   return replacement === undefined ? null : cardinal([...tokens.slice(0, -1), replacement]);
 }
 

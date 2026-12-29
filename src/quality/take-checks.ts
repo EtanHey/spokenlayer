@@ -99,7 +99,9 @@ function numberWord(word: string): boolean {
 function canonicalWords(word: string): readonly [string, ...string[]] {
   const token = normalize(word);
   // Expand only a written apostrophe: e.g. ordinary "well" must not become "we will".
-  const expansion = /['’]/.test(word) ? CONTRACTIONS[token] ?? token : transcriptionSpelling(token);
+  const expansion = /['’]/.test(word)
+    ? Object.hasOwn(CONTRACTIONS, token) ? CONTRACTIONS[token] : token
+    : transcriptionSpelling(token);
   return typeof expansion === "string" ? [expansion] : expansion;
 }
 

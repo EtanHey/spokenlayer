@@ -52,3 +52,9 @@ for (const [sent, heard] of stillEquivalent) {
     expect(wordMismatches(heard, words(sent), { setting: "a" }).pass).toBe(true);
   });
 }
+
+for (const text of ["call constructor", "call construct'or"]) {
+  test(`word check treats inherited names as ordinary words: ${text}`, () => {
+    expect(wordMismatches(text, words(text)).pass).toBe(true);
+  });
+}
