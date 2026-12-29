@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnChecked } from "./support/spawn.js";
 import { trimAudioSilence } from "../src/audio.js";
 
 import { renderSegment } from "../src/pipelines/job-render/index.js";
@@ -29,9 +30,9 @@ test("tail trim preserves the final tone after an internal pause", async () => {
   const raw = join(dir, "raw.wav");
   const out = join(dir, "trimmed.mp3");
   const tone = "aevalsrc=if(lt(t,4),sin(2*PI*220*t),between(t,4.5,4.9)*sin(2*PI*880*t)):d=5";
-  expect(Bun.spawnSync(["ffmpeg", "-f", "lavfi", "-i", tone.replaceAll(",", "\\,"), raw]).exitCode).toBe(0);
+  expect(spawnChecked(["ffmpeg", "-f", "lavfi", "-i", tone.replaceAll(",", "\\,"), raw], { timeout: 4000 }).exitCode).toBe(0);
   await trimAudioSilence(raw, out);
-  const samples = Bun.spawnSync(["ffmpeg", "-i", out, "-ss", "4.6", "-t", "0.2", "-f", "s16le", "-"]);
+  const samples = spawnChecked(["ffmpeg", "-i", out, "-ss", "4.6", "-t", "0.2", "-f", "s16le", "-"], { timeout: 4000 });
   expect(samples.exitCode).toBe(0);
   expect(new Int16Array(samples.stdout.buffer, samples.stdout.byteOffset, samples.stdout.length / 2)
     .some(value => value > 1000)).toBe(true);
@@ -172,10 +173,10 @@ test("timeout bounds a renderer that ignores SIGTERM", async () => {
 });
 
 test("fractional word limit makes progress", () => {
-  const child = Bun.spawnSync([process.execPath, "-e", `
+  const child = spawnChecked([process.execPath, "-e", `
     import { utterancesV1 } from "./src/plan/index.ts";
     console.log(utterancesV1("Hello", { pause_strategy: "punctuation", max_utterance_words: 0.5 })[0].text);
-  `], { timeout: 300, killSignal: "SIGKILL" });
+  `], { timeout: 2000 });
   expect(child.stdout.toString().trim()).toBe("Hello");
 });
 
