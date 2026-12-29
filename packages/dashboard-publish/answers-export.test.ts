@@ -1,7 +1,7 @@
 import {test, expect} from 'bun:test';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
-import {mkdtempSync, writeFileSync, rmSync} from 'node:fs';
+import {mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 // @ts-ignore standalone publisher command
@@ -21,7 +21,13 @@ test('refuses truncated or capped database reads', () => {
 });
 test('publish lock refuses without modifying the lock', () => {
  const dir=mkdtempSync(join(tmpdir(),'nl-export-test-'));
- try {assertUnlocked(dir); writeFileSync(join(dir,'DEPLOY.lock'),'synthetic'); expect(() => assertUnlocked(dir)).toThrow('PUBLISH_LOCK');} finally {rmSync(dir,{recursive:true});}
+ const lock = join(dir,'DEPLOY.lock');
+ try {
+   assertUnlocked(dir);
+   writeFileSync(lock,'synthetic');
+   expect(() => assertUnlocked(dir)).toThrow('PUBLISH_LOCK');
+   expect(readFileSync(lock)).toEqual(Buffer.from('synthetic'));
+ } finally {rmSync(dir,{recursive:true});}
 });
 
 const notePage = `<article data-decision="intro" data-title="Synthetic opening"><textarea></textarea></article>` + page;
