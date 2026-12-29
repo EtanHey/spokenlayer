@@ -166,6 +166,7 @@ test("release: a session without an artifact store refuses INVALID_REQUEST", asy
 });
 
 test("shutdown: settlement leaves no unnamed lease at every publication offset", async () => {
+  const closedStreams: AsyncIterable<Event>[] = [];
   for (const mode of ["put", "stop", "release", "failure"]) for (let offset = 0; offset < 16; offset++) for (const deadline of [0, 100]) {
     const clock = new FakeClock(), store = createArtifactStore(new Map(), 1);
     const backend = new ScriptedBackend(clock); backend.script([{ latency_ms: 1, late_after_cancel: false, result: { kind: "audio", ...pcmAudio(24) } }]);
@@ -197,6 +198,13 @@ test("shutdown: settlement leaves no unnamed lease at every publication offset",
     await clock.advance(1); for (let i = 0; i < 128; i++) await Promise.resolve();
     expect(shutdown).toBeDefined(); await shutdown; await collect; expect(ended).toBe(true);
     const before = events.length; await clock.advance(50); expect(events.length).toBe(before);
+    closedStreams.push(engine.events);
+  }
+  // Share one timer turn across the matrix, then require each closed queue to answer immediately.
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  for (const stream of closedStreams) {
+    const next = stream[Symbol.asyncIterator]().next();
+    expect(await Promise.race([next, Promise.resolve("still pending")])).toEqual({ done: true, value: undefined });
   }
 });
 
