@@ -231,6 +231,24 @@ for (const footer of ["| Voice | Role |", "> Credits"]) {
   });
 }
 
+test("display consumes distinct segments in script order across cues", () => {
+  const script = "## Segment c1q\nFirst question?\n## Segment c1a\nSecond answer.";
+  const display = (...texts: string[]) => JSON.stringify(texts.map(text => ({ text })));
+  expect(checkDisplay(display("First", "question?", "Second answer."), script).status).toBe("PASS");
+  expect(checkDisplay(display("Second answer.", "First question?"), script).status).toBe("FAIL");
+});
+
+test("segment matching cannot consume a fragment of a changed range or word", () => {
+  expect(checkDisplay(tinyHtml("3–50", []), "## Segment c1q\n3-5").status).toBe("FAIL");
+  expect(checkDisplay(tinyHtml("unwell - known", []), "## Segment c1q\nwell-known").status).toBe("FAIL");
+});
+
+test("repeated narration requires a second occurrence", () => {
+  const script = "## Segment c1q\nAgain.\n## Segment c1a\nAgain.";
+  expect(checkDisplay(tinyHtml("Again. Again.", []), script).status).toBe("PASS");
+  expect(checkDisplay(tinyHtml("Again.", []), script).status).toBe("FAIL");
+});
+
 test("--script segment presence: a substituted segment word fails the gate", () => {
   // Display faithfully shows c1q but NOT c1a (substituted text).
   const html = tinyHtml(

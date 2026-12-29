@@ -6,7 +6,7 @@
  *   1. DISPLAY == SCRIPT  — the teleprompter spine must show clean script text,
  *      never whisper-garble mishears (e.g. "clod"/"clawed" for "Claude"). If a
  *      script is supplied, each segment's script text must appear verbatim in
- *      the HTML.
+ *      the HTML in script order, allowing cosmetic typography differences.
  *   2. EXPERT TONE/BODY/CONSISTENCY — the expert segments must match the target
  *      TONE (loudness-invariant spectral TILT = hp_mean − body_mean) of the
  *      supplied tone-anchor clip, AND match the BODY loudness + CONSISTENCY of
@@ -366,9 +366,19 @@ function checkDisplay(
       // teleprompter text fields. Normalize once for tolerant substring tests.
       const displayNorm = normalizeForCompare(texts.join(" "));
       const missing: string[] = [];
+      let cursor = 0;
       for (const seg of segments) {
-        if (!displayNorm.includes(normalizeForCompare(seg.text))) {
+        const text = normalizeForCompare(seg.text);
+        let start = displayNorm.indexOf(text, cursor);
+        // A prefix of a different number or a suffix of a different word
+        // cannot satisfy this segment. Keep looking for a complete match.
+        while (start !== -1 && (insideWord(displayNorm, start) || insideWord(displayNorm, start + text.length))) {
+          start = displayNorm.indexOf(text, start + 1);
+        }
+        if (start === -1) {
           missing.push(`${seg.id}: ${truncate(seg.text, 72)}`);
+        } else {
+          cursor = start + text.length;
         }
       }
       if (missing.length > 0) {
@@ -377,7 +387,7 @@ function checkDisplay(
           `${missing.length} script segment(s) not faithfully displayed:`,
         );
         for (const m of missing.slice(0, 18)) {
-          lines.push(`  MISSING: ${m}`);
+          lines.push(`  MISSING: ${m} (absent or out of order)`);
         }
       } else {
         lines.push(
@@ -388,6 +398,12 @@ function checkDisplay(
   }
 
   return { name: "DISPLAY==SCRIPT", status, lines };
+}
+
+function insideWord(display: string, offset: number): boolean {
+  const adjacent = /(?<=[\p{L}\p{N}])(?=[\p{L}\p{N}])/uy;
+  adjacent.lastIndex = offset;
+  return adjacent.test(display);
 }
 
 function escapeRegExp(value: string): string {
