@@ -255,6 +255,23 @@ test("segment matching cannot consume a fragment of a changed range or word", ()
   expect(checkDisplay(tinyHtml("unwell - known", []), "## Segment c1q\nwell-known").status).toBe("FAIL");
 });
 
+for (const [script, cue, expected] of [
+  ["I can", "I can’t", "FAIL"],
+  ["I can", "I can't", "FAIL"],
+  ["esprit", "l’esprit", "FAIL"],
+  ["3-5", "3–5.6", "FAIL"],
+  ["3-5.", "3–5.6", "FAIL"],
+  ["5", "2.5", "FAIL"],
+  ["I can", "‘I can’ she said.", "PASS"],
+  ["I can", "'I can'", "PASS"],
+  ["3-5", "3–5.", "PASS"],
+  ["I can", "I can’t today. I can tomorrow.", "PASS"],
+] as const) {
+  test(`segment boundary: ${script} in ${cue} should ${expected}`, () => {
+    expect(checkDisplay(tinyHtml(cue, []), `## Segment c1q\n${script}`).status).toBe(expected);
+  });
+}
+
 test("repeated narration requires a second occurrence", () => {
   const script = "## Segment c1q\nAgain.\n## Segment c1a\nAgain.";
   expect(checkDisplay(tinyHtml("Again. Again.", []), script).status).toBe("PASS");

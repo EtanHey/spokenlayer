@@ -399,7 +399,14 @@ function checkDisplay(
 function insideWord(display: string, offset: number): boolean {
   const adjacent = /(?<=[\p{L}\p{N}])(?=[\p{L}\p{N}])/uy;
   adjacent.lastIndex = offset;
-  return adjacent.test(display);
+  if (adjacent.test(display)) return true;
+
+  // Neither side of an internal apostrophe or decimal point is a break.
+  // Quotes and sentence stops still delimit a complete word or number.
+  const apostrophe = /(?<=\p{L})(?='\p{L})|(?<=\p{L}')(?=\p{L})/uy;
+  const decimal = /(?<=\p{Nd})(?=\.\p{Nd})|(?<=\p{Nd}\.)(?=\p{Nd})/uy;
+  apostrophe.lastIndex = decimal.lastIndex = offset;
+  return apostrophe.test(display) || decimal.test(display);
 }
 
 function escapeRegExp(value: string): string {
