@@ -1,4 +1,4 @@
-import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile, link, symlink, unlink } from "node:fs/promises";
+import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile, link, symlink, unlink, readlink, lstat } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import path from "node:path";
@@ -104,8 +104,16 @@ async function preserveLegacyTake(dir: string, base: string, rate: number): Prom
     await publishLegacyFile(`${from}.wav`, `${to}.wav`);
   } catch (error) {
     // A newer take wins. A missing or unusable destination cannot release the old name.
-    return (error as NodeJS.ErrnoException).code === "EEXIST"
-      && await wavSamples(`${to}.wav`).then(info => info.sampleRate === rate && info.samples > 0, () => false);
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    const wav = `${to}.wav`;
+    if (!existsSync(wav)) {
+      // Restore only our missing sibling. Unlinking the public name could evict a concurrent winner.
+      const lost = await readlink(wav).catch(() => undefined);
+      if (lost && path.basename(lost) === lost && lost.startsWith(`.${path.basename(wav)}.`)) {
+        await publishLegacyFile(`${from}.wav`, path.join(dir, lost)).catch(() => {});
+      }
+    }
+    return wavSamples(wav).then(info => info.sampleRate === rate && info.samples > 0, () => false);
   }
   // A missing digest-bound stamp just means the next checked hit must re-judge the take.
   await publishLegacyFile(`${from}.checks.json`, `${to}.checks.json`).catch(() => {});
@@ -367,6 +375,59 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
   return { kind: "rendered", cacheKey, bytes: info.size, atempoNote, breathingNote, loudnessNote, cacheNote, piecesNote, joinGainDb };
 }
 
+async function existingEntry(file: string) {
+  try {
+    const entry = await lstat(file);
+    if (!entry.isFile() && !entry.isSymbolicLink() && !entry.isDirectory())
+      throw new RunnerFailure(`cannot replace a special file during checked publication: ${file}`);
+    return entry;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+}
+
+// The receipt is the commit point. Withdraw it before touching its WAV and
+// restore it only after both old files are back. A failed rename leaves the
+// original destination intact, so record undo steps only for completed moves.
+async function publishCheckedFiles(
+  wav: string, destination: string, pieces: string, piecesDir: string | undefined,
+  undo: Array<() => Promise<void>>,
+): Promise<void> {
+  if (piecesDir && existsSync(pieces)) {
+    await mkdir(path.dirname(piecesDir), { recursive: true });
+    const previousDir = await existingEntry(piecesDir);
+    const staged = await stat(pieces, { bigint: true });
+    await rename(pieces, piecesDir);
+    undo.push(async () => {
+      const current = await lstat(piecesDir, { bigint: true });
+      if (current.dev !== staged.dev || current.ino !== staged.ino || current.mtimeNs !== staged.mtimeNs)
+        throw new Error(`pieces directory changed during publication: ${piecesDir}`);
+      await rename(piecesDir, pieces);
+      if (previousDir) await mkdir(piecesDir, { mode: previousDir.mode });
+    });
+  }
+
+  const previous = path.join(path.dirname(wav), "previous.wav");
+  const receipt = `${destination}.cache.json`;
+  const oldReceipt = await existingEntry(receipt);
+  if (oldReceipt?.isFile() || oldReceipt?.isSymbolicLink()) {
+    await rename(receipt, `${previous}.cache.json`);
+    undo.push(() => rename(`${previous}.cache.json`, receipt));
+  }
+
+  for (const suffix of ["", ".spoken.txt"]) {
+    const from = wav + suffix, to = destination + suffix, backup = previous + suffix;
+    const old = await existingEntry(to);
+    if (old?.isSymbolicLink()) await symlink(await readlink(to), backup);
+    else if (old?.isFile()) {
+      await link(to, backup).catch(() => copyFile(to, backup, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE));
+    }
+    await rename(from, to);
+    undo.push(() => old ? rename(backup, to) : rename(to, from));
+  }
+}
+
 /** Pitch is a gate; word mismatches rank bounded retries without freezing a rejected take. */
 export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<LocalTtsRenderResult> {
   // Memoised for this run only: retries reuse it; subsequent runs read fresh bytes.
@@ -380,6 +441,7 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
   if (args.keepPiecesDir !== undefined) await assertKeepPiecesDir(args.keepPiecesDir);
   const evidence: TakeCheckReceipt = { attempts: 0, failures: [], gaveUp: false };
   const stage = await mkdtemp(`${args.output}.checks-`);
+  const undo: Array<() => Promise<void>> = [];
   const output = path.join(stage, "take.wav");
   // Pieces are always kept in the stage: the cut-join check reads them; --keep-pieces publishes them.
   const pieces = path.join(stage, "pieces");
@@ -536,21 +598,17 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
           const stampKey = result.kind === "cache-hit" ? path.basename(result.cachePath, ".wav") : key;
           await writeTakeChecksVersion(args.cacheDir, stampKey, output);
         }
-        const piecesDir = args.keepPiecesDir && existsSync(pieces) ? args.keepPiecesDir : undefined;
-        if (piecesDir) await mkdir(path.dirname(piecesDir), { recursive: true });
-        // Keep the pieces in the disposable stage until both output writes succeed.
-        // Publishing them earlier would leave a nonempty directory that blocks a retry.
-        await rename(output, args.output);
-        await writeFile(`${args.output}.spoken.txt`, await readFile(`${output}.spoken.txt`));
-        if (piecesDir) await rename(pieces, piecesDir);
         const keptPieces = args.keepPiecesDir === undefined ? undefined : source === "cache"
           ? { dir: args.keepPiecesDir, count: 0, skipped: PIECES_ON_HIT }
-          : { dir: args.keepPiecesDir, count: JSON.parse(await readFile(path.join(args.keepPiecesDir, "pieces.json"), "utf8")).pieces.length };
+          : { dir: args.keepPiecesDir, count: JSON.parse(await readFile(path.join(pieces, "pieces.json"), "utf8")).pieces.length };
+        await publishCheckedFiles(output, args.output, pieces, args.keepPiecesDir, undo);
         if (recognition && recognition.wavSha256 === await hashTakeWav(args.output).catch(() => undefined)) {
           evidence.recognition = recognition;
         }
-        await writeTakeCacheReceipt(args.output, key, { cacheEnabled: cacheAccepted,
+        const receipt = await writeTakeCacheReceipt(output, key, { cacheEnabled: cacheAccepted,
           refreshed: args.refreshCache && cacheAccepted, keptPieces, takeChecks: evidence });
+        await rename(receipt, `${args.output}.cache.json`);
+        undo.length = 0;
         const pitchNote = evidence.pitchNote ? ` pitch=${evidence.pitchNote}` : "";
         return result.kind === "cache-hit" ? { ...result,
           piecesNote: (keptPieces ? ` pieces=skipped(${PIECES_ON_HIT})` : "") + pitchNote }
@@ -566,6 +624,12 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
       refresh = false;
     }
   } finally {
+    try {
+      for (const restore of undo.reverse()) await restore();
+    } catch (error) {
+      // Never discard the only surviving backups if rollback itself failed.
+      throw new RunnerFailure(`could not undo checked publication, retained ${stage}: ${String(error)}`);
+    }
     await rm(stage, { recursive: true, force: true });
   }
 }
