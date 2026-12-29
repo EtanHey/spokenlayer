@@ -84,8 +84,13 @@ function createSample(dir: string, script = "First") {
   }, dir);
 }
 
-function externalRender(dir: string, probe = async () => 1, code = 'require("node:fs").writeFileSync(process.argv[1], "audio")') {
-  return renderJob("sample", dir, { qwen: {}, external: {
+function externalRender(
+  dir: string,
+  probe = async () => 1,
+  code = 'require("node:fs").writeFileSync(process.argv[1], "audio")',
+  jobId = "sample",
+) {
+  return renderJob(jobId, dir, { qwen: {}, external: {
     command: process.execPath, args: ["-e", code, "{output_path}"], audio_duration_probe: probe,
   } });
 }
@@ -119,9 +124,11 @@ test("replacement job stays queued when an earlier render finishes", async () =>
   expect(outcome).toBeInstanceOf(Error);
 });
 
-test("result reads wait for the manifest of the replacement job", async () => {
+test.each(["sample", "alias"])("result reads through %s wait for the manifest of the replacement job", async (lookup) => {
   const dir = await scratch();
   const { job_path } = await createSample(dir);
+  const readDir = lookup === "sample" ? dir : join(await scratch(), "alias");
+  if (readDir !== dir) await symlink(dir, readDir, "dir");
   const swapped = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const move = fs.rename;
@@ -135,7 +142,7 @@ test("result reads wait for the manifest of the replacement job", async () => {
   const replacement = createSample(dir, "Second");
   try {
     await Promise.race([swapped.promise, replacement.then(() => { throw new Error("missed job rename"); })]);
-    const read = getJobResult("sample", dir);
+    const read = getJobResult("sample", readDir);
     await Promise.race([read, Bun.sleep(100)]);
     release.resolve();
     const { job, manifest } = await read;
@@ -162,6 +169,48 @@ test("render refusals distinguish a replacement from an ordinary duplicate", asy
     await expect(held.result).rejects.toThrow("Job replaced during rendering: sample");
   }
   expect((await externalRender(dir)).status.status).toBe("done");
+});
+
+test("render exclusion follows the job folder when names differ in case", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  const shared = await Bun.file(join(dir, "jobs", "SAMPLE", "job.json")).exists();
+  if (!shared) {
+    await createJobFromPayload({
+      job_id: "SAMPLE", renderer: "external-command", voice_profile: "sample",
+      segments: [{ title: "Other", script: "Independent" }],
+    }, dir);
+  }
+  const held = await holdRender(dir);
+  let probes = 0;
+  try {
+    await expect(externalRender(dir)).rejects.toThrow("Job already rendering: sample");
+    const other = externalRender(dir, async () => ++probes, undefined, "SAMPLE");
+    if (shared) {
+      await expect(other).rejects.toThrow("Job already rendering: SAMPLE");
+      expect(probes).toBe(0);
+    } else {
+      expect((await other).manifest.segments[0].script).toBe("Independent");
+      expect(probes).toBe(1);
+    }
+  } finally {
+    held.release();
+    await held.result;
+  }
+});
+
+test("another path to the same job folder cannot start a duplicate render", async () => {
+  const dir = await scratch();
+  const alias = join(await scratch(), "alias");
+  await symlink(dir, alias, "dir");
+  await createSample(dir);
+  const held = await holdRender(dir);
+  try {
+    await expect(externalRender(alias)).rejects.toThrow("Job already rendering: sample");
+  } finally {
+    held.release();
+    await held.result;
+  }
 });
 
 test("rerender clears terminal markers and previous results", async () => {

@@ -5,6 +5,7 @@ import path from "node:path";
 import { readEnv } from "./core/env.js";
 
 import {
+  ensureDirectory,
   fileExists,
   getAllJobIds,
   getDataDir,
@@ -176,6 +177,20 @@ const updates = new Map<string, Promise<void>>();
 type JobGeneration = { ino: bigint; ctimeNs: bigint };
 const rendering = new Map<string, JobGeneration>();
 
+// The directory survives job.json replacement. Different spellings can name
+// one directory, while on a case-sensitive volume they can name distinct jobs.
+async function jobKey(jobId: string, dataDir: string, operation: "create" | "status" | "read" = "read") {
+  const { jobDir } = pathsForJob(jobId, dataDir);
+  if (operation === "create") await ensureDirectory(jobDir);
+  try {
+    const { dev, ino } = await stat(jobDir, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw new Error(operation === "status" ? `Status not found for job: ${jobId}` : `Job not found: ${jobId}`);
+  }
+}
+
 function sameGeneration(a: JobGeneration, b: JobGeneration): boolean {
   return a.ino === b.ino && a.ctimeNs === b.ctimeNs;
 }
@@ -205,7 +220,8 @@ export async function createJobFromPayload(payload: unknown, dataDir = getDataDi
   if (profile?.id && profile.id !== job.voice_profile) {
     job.voice_profile = profile.id;
   }
-  const { job: savedJob, paths } = await updateJob(pathsForJob(job.job_id, dataDir).jobPath, () => initializeJob(job, dataDir));
+  const key = await jobKey(job.job_id, dataDir, "create");
+  const { job: savedJob, paths } = await updateJob(key, () => initializeJob(job, dataDir));
   return {
     job_id: savedJob.job_id,
     job_path: paths.jobPath,
@@ -220,7 +236,7 @@ export async function createJobFromFile(jobFilePath: string, dataDir = getDataDi
 }
 
 export async function getStatusSummary(jobId: string, dataDir = getDataDir()): Promise<StatusSummary> {
-  return updateJob(pathsForJob(jobId, dataDir).jobPath, () => readStatusSummary(jobId, dataDir));
+  return updateJob(await jobKey(jobId, dataDir, "status"), () => readStatusSummary(jobId, dataDir));
 }
 
 async function readStatusSummary(jobId: string, dataDir: string): Promise<StatusSummary> {
@@ -240,7 +256,7 @@ async function readStatusSummary(jobId: string, dataDir: string): Promise<Status
 }
 
 export async function getJobResult(jobId: string, dataDir = getDataDir()) {
-  return updateJob(pathsForJob(jobId, dataDir).jobPath, () => readJobResult(jobId, dataDir));
+  return updateJob(await jobKey(jobId, dataDir), () => readJobResult(jobId, dataDir));
 }
 
 async function readJobResult(jobId: string, dataDir: string) {
@@ -277,11 +293,12 @@ export async function renderJob(
   dataDir = getDataDir(),
   config?: RendererRuntimeConfig,
 ): Promise<RenderJobResult> {
-  const key = pathsForJob(jobId, dataDir).jobPath;
+  const key = await jobKey(jobId, dataDir);
+  const { jobPath } = pathsForJob(jobId, dataDir);
   // initializeJob atomically replaces job.json even for identical payloads.
   const generation = await updateJob(key, async () => {
-    if (!(await fileExists(key))) throw new Error(`Job not found: ${jobId}`);
-    const current = await stat(key, { bigint: true });
+    if (!(await fileExists(jobPath))) throw new Error(`Job not found: ${jobId}`);
+    const current = await stat(jobPath, { bigint: true });
     const active = rendering.get(key);
     if (active) {
       if (!sameGeneration(active, current)) {
@@ -295,7 +312,7 @@ export async function renderJob(
   const takes = new ExternalTakes();
   let published = false;
   try {
-    const result = await renderCurrentJob(jobId, dataDir, generation, takes, config);
+    const result = await renderCurrentJob(jobId, dataDir, key, generation, takes, config);
     published = true;
     return result;
   } finally {
@@ -307,12 +324,13 @@ export async function renderJob(
 async function renderCurrentJob(
   jobId: string,
   dataDir: string,
+  key: string,
   generation: JobGeneration,
   takes: ExternalTakes,
   config?: RendererRuntimeConfig,
 ): Promise<RenderJobResult> {
   const paths = pathsForJob(jobId, dataDir);
-  const publish = (write: () => Promise<void>) => updateJob(paths.jobPath, async () => {
+  const publish = (write: () => Promise<void>) => updateJob(key, async () => {
     const current = await stat(paths.jobPath, { bigint: true });
     if (!sameGeneration(generation, current)) {
       throw new Error(`Job replaced during rendering: ${jobId}`);
