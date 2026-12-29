@@ -151,6 +151,21 @@ test("parseScriptSegments: only `## Segment cNx` blocks, never frontmatter/separ
   expect(segments.some((s) => s.text.includes("Voice profile"))).toBe(false);
 });
 
+test("--script matches the full segment across cues and rejects a changed or missing middle", () => {
+  const words = Array.from({ length: 25 }, (_, i) => `item${i + 1}`);
+  const script = `## Segment c1q\n${words.join(" ")}\n---`;
+  const display = (middle: string) => JSON.stringify({
+    cues: [
+      { text: words.slice(0, 12).join(" ") },
+      { text: middle },
+      { text: words.slice(13).join(" ") },
+    ],
+  });
+  expect(checkDisplay(display("  ITEM13\n"), script).status).toBe("PASS");
+  expect(checkDisplay(display("changed"), script).status).toBe("FAIL");
+  expect(checkDisplay(display(""), script).status).toBe("FAIL");
+});
+
 test("--script segment presence: a substituted segment word fails the gate", () => {
   // Display faithfully shows c1q but NOT c1a (substituted text).
   const html = tinyHtml(

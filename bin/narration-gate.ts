@@ -370,7 +370,7 @@ function checkDisplay(
       const displayNorm = normalizeForCompare(texts.join(" "));
       const missing: string[] = [];
       for (const seg of segments) {
-        if (!segmentPresentInDisplay(seg.text, displayNorm)) {
+        if (!displayNorm.includes(normalizeForCompare(seg.text))) {
           missing.push(`${seg.id}: ${truncate(seg.text, 72)}`);
         }
       }
@@ -431,30 +431,6 @@ function parseScriptSegments(scriptText: string): ScriptSegment[] {
  */
 function normalizeForCompare(value: string): string {
   return value.toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-/**
- * Robust presence test for a segment's narration inside the normalized display.
- * First tries a full normalized-substring match; if that is too brittle (e.g.
- * the build splits text across separate `text:` fields), falls back to checking
- * a representative slice — the first ~12 and last ~12 words appear, in order.
- */
-function segmentPresentInDisplay(
-  segText: string,
-  displayNorm: string,
-): boolean {
-  const segNorm = normalizeForCompare(segText);
-  if (segNorm.length === 0) return true;
-  if (displayNorm.includes(segNorm)) return true;
-
-  const words = segNorm.split(" ").filter((w) => w.length > 0);
-  const slice = 12;
-  const head = words.slice(0, slice).join(" ");
-  const tail = words.slice(Math.max(0, words.length - slice)).join(" ");
-  const headIdx = displayNorm.indexOf(head);
-  if (headIdx === -1) return false;
-  const tailIdx = displayNorm.indexOf(tail, headIdx);
-  return tailIdx >= headIdx;
 }
 
 // ---- ffmpeg helpers --------------------------------------------------------
