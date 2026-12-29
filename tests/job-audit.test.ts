@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnChecked } from "./support/spawn.js";
@@ -187,6 +187,44 @@ test("only a successful rerender retires finished external takes and their sidec
   expect(entries).not.toContain(failed!);
   expect(entries).toContain("take-backup");
   expect(await readFile(join(root, "take-backup", "sidecar"), "utf8")).toBe("previous");
+});
+
+test("a take copied over a partial result before finish stays unowned", async () => {
+  const dir = await scratch();
+  await createJobFromPayload({
+    job_id: "sample", renderer: "external-command", voice_profile: "sample",
+    segments: [{ title: "First", script: "One" }, { title: "Second", script: "Two" }],
+  }, dir);
+  await externalRender(dir);
+  let probes = 0;
+  let take = "";
+  await externalRender(dir, async () => {
+    if (++probes === 2) {
+      const { manifest } = await getStatusSummary("sample", dir);
+      take = dirname(manifest!.segments[0].audio_path);
+      const original = join(dir, "original");
+      await rename(take, original);
+      await cp(original, take, { recursive: true });
+      await writeFile(join(take, "keep"), "personal copy");
+    }
+    return 1;
+  });
+  const marked = await Bun.file(join(take, ".spokenlayer-take-finished")).exists();
+  await externalRender(dir);
+  const copy = await readFile(join(take, "keep"), "utf8").catch(() => null);
+  expect({ marked, copy }).toEqual({ marked: false, copy: "personal copy" });
+});
+
+test("a legacy finish marker may already name the inode of a personal copy", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  const first = (await externalRender(dir)).manifest.segments[0];
+  const copy = join(dirname(first.audio_path), "take-copy01");
+  await mkdir(copy);
+  await writeFile(join(copy, "keep"), "personal copy");
+  await writeFile(join(copy, ".spokenlayer-take-finished"), String((await lstat(copy, { bigint: true })).ino));
+  await externalRender(dir);
+  expect(await Bun.file(join(copy, "keep")).exists()).toBe(true);
 });
 
 test("bakeoff rejects normalized collisions before creating jobs", async () => {
