@@ -262,8 +262,17 @@ export async function runMutation(row: MutationRow, cwd = repo) {
     verify(row, red, false);
     if (row.kind === "compat-pattern") {
       const pattern = new RegExp(row.pattern);
-      const passed = new Set(testResults(row, green).filter(t => pattern.test(t.name) && t.result === "pass").map(t => t.key));
-      if (!testResults(row, red).some(t => t.result === "fail" && passed.has(t.key)))
+      // A loop can register several cases with the same file, name and line.
+      // Such a key cannot identify which instance changed, even if one skipped.
+      const selected = (run: Run) => {
+        const results = new Map<string, string>();
+        for (const { name, key, result } of testResults(row, run)) {
+          if (pattern.test(name)) results.set(key, results.has(key) ? "ambiguous" : result);
+        }
+        return results;
+      };
+      const restored = selected(green);
+      if (![...selected(red)].some(([key, result]) => result === "fail" && restored.get(key) === "pass"))
         throw new Error(`No selected test failed and then passed: ${row.name}`);
     }
     const target = row.kind === "named-test" ? `; test ${row.testName}` : row.kind === "conformance-case" ? `; case ${row.caseId}` : "";
