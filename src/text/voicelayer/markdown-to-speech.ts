@@ -18,7 +18,7 @@ export function markdownSpeechLines(markdown: string): MarkdownSpeechLine[] {
   const lines = speechLinesFromFences(markdown);
   let span = 0;
   const output = lines.map(line => {
-    const marker = line.text.match(/^[ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+\[[ xX]\](?!\(|\[[^\]]*\])/)?.[0];
+    const marker = line.text.match(/^[ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+\[[ xX]\](?!\()/)?.[0];
     const at = line.sourceStart + (marker?.indexOf("[") ?? 0);
     while (span < code.length && code[span][1] <= line.sourceStart) span++;
     const literalTask = !!marker && code[span]?.[0] <= at && at < code[span]?.[1];
@@ -47,7 +47,7 @@ export function markdownSpeechLines(markdown: string): MarkdownSpeechLine[] {
       cursor = right;
     }
     protectedText += line.text.slice(cursor);
-    let text = speechLineText(protectedText, !!marker && !literalTask);
+    let text = speechLineText(protectedText, { literalTask });
     // Tokens are local to this line and cannot collide with captured text.
     for (const literal of literals) text = text.split(literal.token).join(literal.text);
     return { ...line, text, completed, taskBody: marker ? line.text.slice(marker.length) : "" };
@@ -71,12 +71,12 @@ export function markdownSpeechLines(markdown: string): MarkdownSpeechLine[] {
   return output.map(({ completed, taskBody, ...line }) => line);
 }
 
-function speechLineText(raw: string, hasTaskMarker: boolean): string {
+function speechLineText(raw: string, { literalTask = false } = {}): string {
   if (/^\s*\[[^\]]+\]:\s*\S+/.test(raw) || /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(raw) || /^\s*=+\s*$/.test(raw)) return "";
   let line = raw.replace(/^\s{0,3}#{1,6}\s+/, "").replace(/\s+#+\s*$/, "").replace(/^[ \t]*(?:>[ \t]*)+/, "");
   if (/^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line)) return "";
   const list = /^\s*(?:[-+*]|\d+[.)])\s+/.test(line);
-  const listMarker = hasTaskMarker ? /^\s*(?:([-+*])|(\d+)([.)]))\s+\[[ xX]\]\s*/ : /^\s*(?:([-+*])|(\d+)([.)]))\s+/;
+  const listMarker = literalTask ? /^\s*(?:([-+*])|(\d+)([.)]))\s+/ : /^\s*(?:([-+*])|(\d+)([.)]))\s+(?:\[[ xX]\]\s*)?/;
   line = line.replace(listMarker, (_match, _bullet, digits, punctuation) => digits ? `${digits}${punctuation} ` : "");
   line = stripInlineLinkTargets(line)
     .replace(/!?\[([^\]]+)\]\[[^\]]*\]/g, "$1")
