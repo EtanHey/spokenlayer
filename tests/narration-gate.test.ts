@@ -77,6 +77,13 @@ test("RED: a denylisted whisper-garble token in a display field fails the gate",
   expect(result.lines.some((l) => l.includes("clod"))).toBe(true);
 });
 
+test("display scanning catches a garble confined to the cue", () => {
+  const html = tinyHtml("The clod model shipped tonight.", ["The", "Claude", "model"]);
+  const result = checkDisplay(html, undefined);
+  expect(result.status).toBe("FAIL");
+  expect(result.lines.some(line => line.includes("clod"))).toBe(true);
+});
+
 test("GREEN: clean display text with no garble passes the gate", () => {
   const html = tinyHtml("The Claude model shipped tonight.", [
     "The",
