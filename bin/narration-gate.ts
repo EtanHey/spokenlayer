@@ -1655,7 +1655,7 @@ export function decideTiming(
   let firstBadSpanIndex = -1;
   for (let i = 0; i < words.length; i += 1) {
     const span = words[i].end - words[i].start;
-    if (span < 0 || span > TIMING_MAX_WORD_SPAN_S) {
+    if (!Number.isFinite(span) || span < 0 || span > TIMING_MAX_WORD_SPAN_S) {
       firstBadSpanIndex = i;
       break;
     }

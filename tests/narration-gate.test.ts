@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawnChecked } from "./support/spawn.js";
 
 import {
   checkDisplay,
+  runGate,
   extractDisplay,
   parseScriptSegments,
   decideTone,
@@ -598,6 +603,28 @@ const cleanAligned: TimingWord[] = [
   { word: "is", start: 0.8, end: 1.2 },
   { word: "aligned", start: 1.2, end: 2.0 },
 ];
+
+test("TIMING fails a missing first start in words.json", async () => {
+  const job = await mkdtemp(path.join(os.tmpdir(), "timing-"));
+  try {
+    const dir = path.join(job, "segments", "c1q");
+    await mkdir(dir, { recursive: true });
+    const html = path.join(job, "index.html");
+    await writeFile(html, tinyHtml("Hello moon", []));
+    await writeFile(path.join(job, "job.json"), JSON.stringify({ segments: [{ id: "c1q", script: "Hello moon" }] }));
+    const audio = spawnChecked(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+      "-t", "1", path.join(dir, "silent.mp3")], { timeout: 5000 });
+    expect(audio.exitCode).toBe(0);
+    const timing = async (start?: number) => {
+      await writeFile(path.join(dir, "words.json"), JSON.stringify([
+        { word: "Hello", start, end: 0.3 }, { word: "moon", start: 0.4, end: 1 },
+      ]));
+      return (await runGate(parseArgs(["--html", html, "--job", job]))).find(r => r.name.startsWith("TIMING"));
+    };
+    expect((await timing(0))?.status).toBe("PASS");
+    expect((await timing())?.status).toBe("FAIL");
+  } finally { await rm(job, { recursive: true, force: true }); }
+});
 
 test("decideTiming GREEN: clean aligned set passes all sub-checks", () => {
   const v = decideTiming(cleanAligned, 4, 2.0);
