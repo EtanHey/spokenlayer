@@ -28,6 +28,12 @@ test("WORD-02: an engine with no timings: every word numeric and estimated", () 
 test("measured timings: mapped in order; count, order, range or invalid entry falls back whole", () => {
   const entries = words.map((w, i) => ({ text: w.text, offset_ms: i * 10, duration_ms: 10 }));
   expect(wordTimes(words, 50, 30, { words: entries })).toEqual(words.map((w, i) => ({ index: w.index, start_ms: 50 + i * 10, end_ms: 60 + i * 10, timing: "measured" })));
+  const irregular = [{ text: "Copper", offset_ms: 1, duration_ms: 4 }, { text: "boats", offset_ms: 9, duration_ms: 8 }, { text: "drift", offset_ms: 21, duration_ms: 7 }];
+  expect(wordTimes(words, 50, 30, { words: irregular })).toEqual([
+    { index: 0, start_ms: 51, end_ms: 55, timing: "measured" },
+    { index: 1, start_ms: 59, end_ms: 67, timing: "measured" },
+    { index: 2, start_ms: 71, end_ms: 78, timing: "measured" },
+  ]);
   for (const raw of [entries.slice(1), [...entries].reverse(), [...entries, null], entries.map(t => ({ ...t, duration_ms: 100 })), entries.map(t => ({ ...t, index: 9 }))])
     expect(wordTimes(words, 50, 30, { words: raw }).every(w => w.timing === "estimated")).toBe(true);
 });
