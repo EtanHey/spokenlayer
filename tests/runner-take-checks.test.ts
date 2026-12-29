@@ -50,6 +50,68 @@ async function fixture(failures: number, seconds = 1, vary = false, text = "Hell
 }
 const receipt = async (output: string) => JSON.parse(await readFile(`${output}.cache.json`, "utf8"));
 
+test("legacy rate proof: an unqualified cache entry hits at its WAV rate", async () => {
+  const f = await fixture(0);
+  try {
+    const base = computeContentHashKey({ spokenText: normalizeForSpeech(f.args.text),
+      referenceAudioSha256: await hashReferenceClip(f.args.resolved.referenceClip),
+      referenceText: f.args.resolved.referenceText, params: {} });
+    for (const sampleRate of [16000, 24000]) {
+      const cacheDir = path.join(f.dir, "old-" + sampleRate);
+      await mkdir(cacheDir);
+      const args = { ...f.args, cacheDir, sampleRate, takeChecks: undefined };
+      await renderLocalTts({ ...args, cache: false });
+      await writeFile(path.join(cacheDir, `${base}.wav`), await readFile(args.output));
+      const calls = f.calls();
+      const result = await renderLocalTts(args);
+      expect(result.kind).toBe("cache-hit");
+      expect((await readFile(args.output)).readUInt32LE(24)).toBe(sampleRate);
+      expect(f.calls()).toBe(calls);
+    }
+  } finally { await f.close(); }
+});
+
+test("a legacy non-default WAV survives a default render", async () => {
+  const f = await fixture(0);
+  try {
+    const args = { ...f.args, cacheDir: path.join(f.dir, "rates") };
+    const oldKey = computeContentHashKey({ spokenText: normalizeForSpeech(args.text),
+      referenceAudioSha256: await hashReferenceClip(args.resolved.referenceClip),
+      referenceText: args.resolved.referenceText, params: { takeChecks: args.takeChecks } });
+    const low = { ...args, sampleRate: 16000 };
+    const original = await renderLocalTts({ ...low, cache: false });
+    const bytes = await readFile(args.output);
+    await mkdir(args.cacheDir);
+    await writeFile(path.join(args.cacheDir, `${oldKey}.wav`), bytes);
+    await writeTakeChecksVersion(args.cacheDir, oldKey);
+    const fresh = await renderLocalTts(args);
+    expect(fresh.kind).toBe("rendered");
+    expect(fresh.cacheKey).toBe(oldKey);
+    expect((await readFile(args.output)).readUInt32LE(24)).toBe(24000);
+    expect(await readTakeChecksVersion(args.cacheDir, original.cacheKey)).toBe(TAKE_CHECKS_VERSION);
+    expect((await renderLocalTts(low)).kind).toBe("cache-hit");
+    expect(await readFile(args.output)).toEqual(bytes);
+    expect(await readTakeChecksVersion(args.cacheDir, original.cacheKey)).toBe(TAKE_CHECKS_VERSION);
+    expect(f.calls()).toBe(2);
+  } finally { await f.close(); }
+});
+
+test("take cache separates sample rates and retains both takes", async () => {
+  const f = await fixture(0);
+  try {
+    const args = { ...f.args, cacheDir: path.join(f.dir, "rates"), takeChecks: undefined };
+    const first = await renderLocalTts(args);
+    const other = await renderLocalTts({ ...args, sampleRate: 16000 });
+    expect((await readFile(args.output)).readUInt32LE(24)).toBe(16000);
+    expect(other.cacheKey).not.toBe(first.cacheKey);
+    for (const sampleRate of [24000, 16000]) {
+      expect((await renderLocalTts({ ...args, sampleRate })).kind).toBe("cache-hit");
+      expect((await readFile(args.output)).readUInt32LE(24)).toBe(sampleRate);
+    }
+    expect(f.calls()).toBe(2);
+  } finally { await f.close(); }
+});
+
 async function fakeWhisper(dir: string, transcripts: string[][]) {
   const home = await realpath(dir);
   const model = path.join(home, ".cache/whisper/ggml-large-v3-turbo.bin");

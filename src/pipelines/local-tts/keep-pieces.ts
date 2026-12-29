@@ -23,7 +23,7 @@ export async function assertKeepPiecesDir(dir: string): Promise<void> {
 }
 
 /** Sample count per channel and sample rate, read from the WAV's own fmt and data chunks. */
-async function wavSamples(file: string): Promise<{ samples: number; sampleRate: number }> {
+export async function wavSamples(file: string): Promise<{ samples: number; sampleRate: number }> {
   const bytes = await readFile(file);
   if (bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WAVE")
     throw new RunnerFailure(`kept piece is not a RIFF/WAVE file: ${file}`);

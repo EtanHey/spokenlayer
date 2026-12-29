@@ -1,4 +1,5 @@
-import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile } from "node:fs/promises";
+import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile, link } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -17,7 +18,7 @@ import { applyBreathingInPlace, planBreathingPieces } from "./breathing.js";
 import { loudnessNormalizeInPlace } from "./loudness.js";
 import { hashReferenceClip, hashTakeWav, computeContentHashKey, readTakeChecksVersion, TAKE_CHECKS_VERSION, writeTakeCacheReceipt,
   writeTakeChecksVersion, type CacheKeyParams } from "./take-cache.js";
-import { assertKeepPiecesDir, keepPieces } from "./keep-pieces.js";
+import { assertKeepPiecesDir, keepPieces, wavSamples } from "./keep-pieces.js";
 
 export interface ResolvedLocalTtsVoice extends CacheKeyParams {
   referenceClip: string;
@@ -51,6 +52,37 @@ export type LocalTtsRenderResult =
   | { kind: "rendered"; cacheKey: string; bytes: number; atempoNote: string; breathingNote: string; loudnessNote: string; cacheNote: string; piecesNote: string };
 
 const PIECES_ON_HIT = "cache hit: no pieces were rendered";
+
+function rateKey(base: string, rate: number): string {
+  return rate === 24000 ? base : createHash("sha256").update(`${base}:${rate}`).digest("hex");
+}
+
+// Old keys had no rate. Preserve the WAV and its digest-bound checks before
+// the default rate can reclaim that path. Never overwrite a newer take.
+async function preserveLegacyRate(args: LocalTtsRenderOptions, base: string): Promise<number | undefined> {
+  const dir = args.cacheDir;
+  const wav = path.join(dir, `${base}.wav`);
+  if (!existsSync(wav)) return undefined;
+  const sampleRate = await wavSamples(wav).then(info => info.sampleRate, () => undefined);
+  if (!sampleRate) {
+    if (args.refreshCache) return undefined;
+    if (args.takeChecks) throw new TakeCheckError("cached WAV has no readable sample rate; no retry performed");
+    throw new RunnerFailure(`cache HIT but frozen WAV is empty or unreadable: ${wav}`);
+  }
+  if (sampleRate !== 24000) {
+    const key = rateKey(base, sampleRate);
+    for (const suffix of [".wav", ".checks.json"]) {
+      try {
+        await link(path.join(dir, base + suffix), path.join(dir, key + suffix));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EEXIST") break;
+        if (code !== "ENOENT" || suffix === ".wav") throw error;
+      }
+    }
+  }
+  return sampleRate;
+}
 
 /** Decode any audio file to mono float samples at `rate`; throws on any decode failure. */
 function decodeMono(file: string, rate: number): Float32Array {
@@ -105,7 +137,7 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
     colonPauseSeconds: resolved.colonPauseSeconds,
     takeChecks: args.takeChecks,
   };
-  const cacheKey = computeContentHashKey({
+  const baseKey = computeContentHashKey({
     spokenText,
     referenceAudioSha256,
     referenceText: resolved.referenceText,
@@ -114,8 +146,12 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
     model: resolved.model,
     params: cacheParams,
   });
+  const cacheKey = rateKey(baseKey, args.sampleRate);
   const cachePath = path.join(cacheDir, `${cacheKey}.wav`);
-  if (args.cache && !args.refreshCache && existsSync(cachePath)) {
+  const legacyRate = args.cache && (cacheKey === baseKey || !existsSync(cachePath))
+    ? await preserveLegacyRate(args, baseKey) : undefined;
+  if (args.cache && !args.refreshCache && existsSync(cachePath)
+    && (cacheKey !== baseKey || legacyRate === args.sampleRate)) {
     await copyFile(cachePath, output);
     const hitInfo = await stat(output).catch(() => undefined);
     if (!hitInfo || hitInfo.size === 0) {
@@ -310,7 +346,7 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
     for (;;) {
       // The existing synthesis path sends a fresh request; the backend supplies variance (no seed API).
       let result = await renderUnchecked({ ...args, output, keepPiecesDir: pieces,
-        cache: args.cache && !refresh && evidence.attempts === 0 && evidence.failures.length === 0, refreshCache: false }, referenceAudioSha256, false);
+        cache: args.cache && evidence.attempts === 0 && evidence.failures.length === 0, refreshCache: refresh }, referenceAudioSha256, false);
       key = result.cacheKey;
       let source: "cache" | "render" = result.kind === "cache-hit" ? "cache" : "render";
       if (source === "render") evidence.attempts++;
