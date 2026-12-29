@@ -1,5 +1,5 @@
-import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile, link } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile, link, symlink, unlink, readlink, lstat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -57,11 +57,8 @@ function rateKey(base: string, rate: number): string {
   return rate === 24000 ? base : createHash("sha256").update(`${base}:${rate}`).digest("hex");
 }
 
-// Old keys had no rate. Preserve the WAV and its digest-bound checks before
-// the default rate can reclaim that path. Never overwrite a newer take.
-async function preserveLegacyRate(args: LocalTtsRenderOptions, base: string): Promise<number | undefined> {
-  const dir = args.cacheDir;
-  const wav = path.join(dir, `${base}.wav`);
+// Old keys had no rate. Only their WAV header can identify the frozen take.
+async function legacySampleRate(args: LocalTtsRenderOptions, wav: string): Promise<number | undefined> {
   if (!existsSync(wav)) return undefined;
   const sampleRate = await wavSamples(wav).then(info => info.sampleRate, () => undefined);
   if (!sampleRate) {
@@ -70,26 +67,72 @@ async function preserveLegacyRate(args: LocalTtsRenderOptions, base: string): Pr
     // Unchecked legacy entries without a readable header retain default-only reuse.
     return 24000;
   }
-  if (sampleRate !== 24000) {
-    const key = rateKey(base, sampleRate);
-    for (const suffix of [".wav", ".checks.json"]) {
-      const from = path.join(dir, base + suffix);
-      const to = path.join(dir, key + suffix);
-      try {
-        await link(from, to);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "EEXIST" || code === "ENOENT") break;
-        try {
-          await copyFile(from, to, constants.COPYFILE_EXCL);
-        } catch {
-          // A read-only cache can still serve the original at its own rate.
-          break;
-        }
+  return sampleRate;
+}
+
+async function publishCopy(from: string, to: string, mode: "replace" | "exclusive"): Promise<void> {
+  const staged = path.join(path.dirname(to), `.${path.basename(to)}.${randomUUID()}`);
+  let copied = false;
+  try {
+    await copyFile(from, staged, constants.COPYFILE_EXCL);
+    copied = true;
+    // Without hard links, a relative symlink gives a complete copy its public
+    // name without replacing a winner. The hidden sibling now backs that name.
+    if (mode === "exclusive") await symlink(path.basename(staged), to);
+    else await rename(staged, to);
+  } catch (error) {
+    // An exclusive copy may have failed partway, or found someone else's file.
+    if (copied || (error as NodeJS.ErrnoException).code !== "EEXIST") await unlink(staged).catch(() => {});
+    throw error;
+  }
+}
+
+async function publishLegacyFile(from: string, to: string): Promise<void> {
+  try {
+    await link(from, to);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || code === "ENOENT") throw error;
+    await publishCopy(from, to, "exclusive");
+  }
+}
+
+async function preserveLegacyTake(dir: string, base: string, rate: number): Promise<boolean> {
+  const from = path.join(dir, base);
+  const to = path.join(dir, rateKey(base, rate));
+  try {
+    await publishLegacyFile(`${from}.wav`, `${to}.wav`);
+  } catch (error) {
+    // A newer take wins. A missing or unusable destination cannot release the old name.
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    const wav = `${to}.wav`;
+    if (!existsSync(wav)) {
+      // Restore only our missing sibling. Unlinking the public name could evict a concurrent winner.
+      const lost = await readlink(wav).catch(() => undefined);
+      if (lost && path.basename(lost) === lost && lost.startsWith(`.${path.basename(wav)}.`)) {
+        await publishLegacyFile(`${from}.wav`, path.join(dir, lost)).catch(() => {});
       }
     }
+    return wavSamples(wav).then(info => info.sampleRate === rate && info.samples > 0, () => false);
   }
-  return sampleRate;
+  // A missing digest-bound stamp just means the next checked hit must re-judge the take.
+  await publishLegacyFile(`${from}.checks.json`, `${to}.checks.json`).catch(() => {});
+  return true;
+}
+
+// Both the unchecked store and a checked retry must protect the legacy name.
+async function storeTake(args: LocalTtsRenderOptions, key: string, output: string): Promise<boolean> {
+  const file = path.join(args.cacheDir, `${key}.wav`);
+  if (args.sampleRate === 24000) {
+    const rate = await legacySampleRate(args, file);
+    if (rate && rate !== 24000 && !await preserveLegacyTake(args.cacheDir, key, rate)) {
+      if (args.refreshCache) throw new RunnerFailure(`--refresh-cache cannot preserve the frozen ${rate} Hz take`);
+      return false;
+    }
+  }
+  await mkdir(args.cacheDir, { recursive: true });
+  await publishCopy(output, file, "replace");
+  return true;
 }
 
 /** Decode any audio file to mono float samples at `rate`; throws on any decode failure. */
@@ -156,10 +199,15 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
   });
   const cacheKey = rateKey(baseKey, args.sampleRate);
   const cachePath = path.join(cacheDir, `${cacheKey}.wav`);
-  const legacyRate = args.cache && (cacheKey === baseKey || !existsSync(cachePath))
-    ? await preserveLegacyRate(args, baseKey) : undefined;
+  const legacyPath = path.join(cacheDir, `${baseKey}.wav`);
+  const legacyRate = args.cache && !args.refreshCache && (cacheKey === baseKey || !existsSync(cachePath))
+    ? await legacySampleRate(args, legacyPath) : undefined;
+  if (cacheKey !== baseKey && legacyRate === args.sampleRate) {
+    // A read-only cache can still serve the original at its own rate.
+    await preserveLegacyTake(cacheDir, baseKey, legacyRate);
+  }
   const hitPath = legacyRate === args.sampleRate && !existsSync(cachePath)
-    ? path.join(cacheDir, `${baseKey}.wav`) : cachePath;
+    ? legacyPath : cachePath;
   if (args.cache && !args.refreshCache && existsSync(hitPath)
     && (cacheKey !== baseKey || legacyRate === args.sampleRate)) {
     await copyFile(hitPath, output);
@@ -310,23 +358,74 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
   // otherwise-good synth. On a REFRESH replacing the entry is the point, so a failure fails.
   let cacheNote = "";
   if (args.cache && store) {
+    let stored = false;
     try {
-      await mkdir(cacheDir, { recursive: true });
-      const cacheTmp = `${cachePath}.tmp-${process.pid}`;
-      await copyFile(output, cacheTmp);
-      await rename(cacheTmp, cachePath);
-      cacheNote = args.refreshCache ? ` cache REFRESH->frozen key=${cacheKey}` : ` cache MISS->frozen key=${cacheKey}`;
+      stored = await storeTake(args, cacheKey, output);
     } catch (error) {
       if (args.refreshCache)
         throw new RunnerFailure(`--refresh-cache could not store the new take for key=${cacheKey}: ${error instanceof Error ? error.message : String(error)}`);
-      cacheNote = ` cache MISS (store failed key=${cacheKey})`;
     }
+    cacheNote = !stored ? ` cache MISS (store failed key=${cacheKey})`
+      : args.refreshCache ? ` cache REFRESH->frozen key=${cacheKey}` : ` cache MISS->frozen key=${cacheKey}`;
   }
   const keptPieces = keepPiecesDir === undefined ? undefined : { dir: keepPiecesDir, count: piecesKept ?? 0 };
   await writeTakeCacheReceipt(output, cacheKey, { cacheEnabled: args.cache, refreshed: args.refreshCache === true, keptPieces });
   const piecesNote = keptPieces ? ` pieces=${keptPieces.count} kept in ${keptPieces.dir}` : "";
 
   return { kind: "rendered", cacheKey, bytes: info.size, atempoNote, breathingNote, loudnessNote, cacheNote, piecesNote, joinGainDb };
+}
+
+async function existingEntry(file: string) {
+  try {
+    const entry = await lstat(file);
+    if (!entry.isFile() && !entry.isSymbolicLink() && !entry.isDirectory())
+      throw new RunnerFailure(`cannot replace a special file during checked publication: ${file}`);
+    return entry;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+}
+
+// The receipt is the commit point. Withdraw it before touching its WAV and
+// restore it only after both old files are back. A failed rename leaves the
+// original destination intact, so record undo steps only for completed moves.
+async function publishCheckedFiles(
+  wav: string, destination: string, pieces: string, piecesDir: string | undefined,
+  undo: Array<() => Promise<void>>,
+): Promise<void> {
+  if (piecesDir && existsSync(pieces)) {
+    await mkdir(path.dirname(piecesDir), { recursive: true });
+    const previousDir = await existingEntry(piecesDir);
+    const staged = await stat(pieces, { bigint: true });
+    await rename(pieces, piecesDir);
+    undo.push(async () => {
+      const current = await lstat(piecesDir, { bigint: true });
+      if (current.dev !== staged.dev || current.ino !== staged.ino || current.mtimeNs !== staged.mtimeNs)
+        throw new Error(`pieces directory changed during publication: ${piecesDir}`);
+      await rename(piecesDir, pieces);
+      if (previousDir) await mkdir(piecesDir, { mode: previousDir.mode });
+    });
+  }
+
+  const previous = path.join(path.dirname(wav), "previous.wav");
+  const receipt = `${destination}.cache.json`;
+  const oldReceipt = await existingEntry(receipt);
+  if (oldReceipt?.isFile() || oldReceipt?.isSymbolicLink()) {
+    await rename(receipt, `${previous}.cache.json`);
+    undo.push(() => rename(`${previous}.cache.json`, receipt));
+  }
+
+  for (const suffix of ["", ".spoken.txt"]) {
+    const from = wav + suffix, to = destination + suffix, backup = previous + suffix;
+    const old = await existingEntry(to);
+    if (old?.isSymbolicLink()) await symlink(await readlink(to), backup);
+    else if (old?.isFile()) {
+      await link(to, backup).catch(() => copyFile(to, backup, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE));
+    }
+    await rename(from, to);
+    undo.push(() => old ? rename(backup, to) : rename(to, from));
+  }
 }
 
 /** Pitch is a gate; word mismatches rank bounded retries without freezing a rejected take. */
@@ -342,6 +441,7 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
   if (args.keepPiecesDir !== undefined) await assertKeepPiecesDir(args.keepPiecesDir);
   const evidence: TakeCheckReceipt = { attempts: 0, failures: [], gaveUp: false };
   const stage = await mkdtemp(`${args.output}.checks-`);
+  const undo: Array<() => Promise<void>> = [];
   const output = path.join(stage, "take.wav");
   // Pieces are always kept in the stage: the cut-join check reads them; --keep-pieces publishes them.
   const pieces = path.join(stage, "pieces");
@@ -490,37 +590,30 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
         reason = undefined;
       }
       if (!reason) {
-        const cacheAccepted = args.cache && !evidence.wordMatch?.keptBest;
-        const cachePath = path.join(args.cacheDir, `${key}.wav`);
-        if (cacheAccepted && source === "render") {
-          await mkdir(args.cacheDir, { recursive: true });
-          const tmp = `${cachePath}.tmp-${process.pid}`;
-          await copyFile(output, tmp);
-          await rename(tmp, cachePath);
-        }
+        const shouldCache = args.cache && !evidence.wordMatch?.keptBest;
+        const storeFailed = shouldCache && source === "render" && !await storeTake(args, key, output);
+        const cacheAccepted = shouldCache && !storeFailed;
         // Bind the record to our checked candidate even if another writer replaces the cache WAV.
         if (cacheAccepted && stampChecks) {
           const stampKey = result.kind === "cache-hit" ? path.basename(result.cachePath, ".wav") : key;
           await writeTakeChecksVersion(args.cacheDir, stampKey, output);
         }
-        if (args.keepPiecesDir && existsSync(pieces)) {
-          await mkdir(path.dirname(args.keepPiecesDir), { recursive: true });
-          await rename(pieces, args.keepPiecesDir);
-        }
-        await rename(output, args.output);
-        await writeFile(`${args.output}.spoken.txt`, await readFile(`${output}.spoken.txt`));
         const keptPieces = args.keepPiecesDir === undefined ? undefined : source === "cache"
           ? { dir: args.keepPiecesDir, count: 0, skipped: PIECES_ON_HIT }
-          : { dir: args.keepPiecesDir, count: JSON.parse(await readFile(path.join(args.keepPiecesDir, "pieces.json"), "utf8")).pieces.length };
+          : { dir: args.keepPiecesDir, count: JSON.parse(await readFile(path.join(pieces, "pieces.json"), "utf8")).pieces.length };
+        await publishCheckedFiles(output, args.output, pieces, args.keepPiecesDir, undo);
         if (recognition && recognition.wavSha256 === await hashTakeWav(args.output).catch(() => undefined)) {
           evidence.recognition = recognition;
         }
-        await writeTakeCacheReceipt(args.output, key, { cacheEnabled: cacheAccepted,
+        const receipt = await writeTakeCacheReceipt(output, key, { cacheEnabled: cacheAccepted,
           refreshed: args.refreshCache && cacheAccepted, keptPieces, takeChecks: evidence });
+        await rename(receipt, `${args.output}.cache.json`);
+        undo.length = 0;
         const pitchNote = evidence.pitchNote ? ` pitch=${evidence.pitchNote}` : "";
         return result.kind === "cache-hit" ? { ...result,
           piecesNote: (keptPieces ? ` pieces=skipped(${PIECES_ON_HIT})` : "") + pitchNote }
-          : { ...result, cacheNote: cacheAccepted ? ` cache checked->frozen key=${key}` : evidence.wordMatch?.keptBest ? " cache skipped: kept best word-mismatch take" : "",
+          : { ...result, cacheNote: storeFailed ? ` cache MISS (store failed key=${key})`
+            : cacheAccepted ? ` cache checked->frozen key=${key}` : evidence.wordMatch?.keptBest ? " cache skipped: kept best word-mismatch take" : "",
             piecesNote: (keptPieces ? ` pieces=${keptPieces.count} kept in ${args.keepPiecesDir}` : "") + pitchNote };
       }
       await rm(pieces, { recursive: true, force: true });
@@ -531,6 +624,12 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
       refresh = false;
     }
   } finally {
+    try {
+      for (const restore of undo.reverse()) await restore();
+    } catch (error) {
+      // Never discard the only surviving backups if rollback itself failed.
+      throw new RunnerFailure(`could not undo checked publication, retained ${stage}: ${String(error)}`);
+    }
     await rm(stage, { recursive: true, force: true });
   }
 }

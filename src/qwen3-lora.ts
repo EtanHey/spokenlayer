@@ -304,16 +304,22 @@ async function writeJsonlFromMetadata(args: {
     if (args.outputAudioDir) {
       await mkdir(args.outputAudioDir, { recursive: true });
       const { base, name, ext } = path.parse(sourceAudio);
-      let filename = base;
-      // Both splits share one folder, including on case-insensitive volumes.
-      for (let suffix = 2; args.copiedNames.has(filename.normalize().toLowerCase()); suffix++) {
-        filename = `${name}-${suffix}${ext}`;
+      // Both splits share one folder. An existing name may be the reference
+      // recording, even when we generated the suffix ourselves.
+      for (let suffix = 1; ; suffix++) {
+        const filename = suffix === 1 ? base : `${name}-${suffix}${ext}`;
+        const folded = filename.normalize().toLowerCase();
+        if (args.copiedNames.has(folded)) continue;
+        audioPath = path.join(args.outputAudioDir, filename);
+        try {
+          await copyFile(sourceAudio, audioPath, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+          throw error;
+        }
+        args.copiedNames.add(folded);
+        break;
       }
-      args.copiedNames.add(filename.normalize().toLowerCase());
-      audioPath = path.join(args.outputAudioDir, filename);
-      await copyFile(sourceAudio, audioPath, constants.COPYFILE_FICLONE).catch(
-        () => copyFile(sourceAudio, audioPath),
-      );
     }
     lines.push(
       JSON.stringify({

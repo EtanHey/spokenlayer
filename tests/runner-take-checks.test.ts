@@ -72,6 +72,104 @@ test("legacy rate proof: an unqualified cache entry hits at its WAV rate", async
   } finally { await f.close(); }
 });
 
+async function seedLegacyTake(f: Awaited<ReturnType<typeof fixture>>, checked: boolean) {
+  if (!checked) f.args.takeChecks = undefined;
+  const args = { ...f.args, cacheDir: path.join(f.dir, "rates") };
+  await mkdir(args.cacheDir);
+  const legacy = path.join(args.cacheDir, `${await frozenKey(f)}.wav`);
+  // One second at 16 kHz, with a 44-byte PCM header.
+  const old = tone(270, 2 / 3);
+  old.writeUInt32LE(16000, 24);
+  old.writeUInt32LE(32000, 28);
+  await writeFile(legacy, old);
+  return { args, legacy, old, low: { ...args, sampleRate: 16000 } };
+}
+
+for (const checked of [false, true]) {
+  test(`a failed legacy copy spares the only take on a default miss and refresh (checked=${checked})`, async () => {
+    const f = await fixture(0);
+    const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+    const copy = fs.copyFile;
+    try {
+      const { args, legacy, old, low } = await seedLegacyTake(f, checked);
+      let failures = 0;
+      const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
+        if (from === legacy && path.dirname(String(to)) === args.cacheDir) {
+          failures++;
+          await writeFile(to, old.subarray(0, 44), { flag: "wx" });
+          throw Object.assign(new Error("copy failed"), { code: "EIO" });
+        }
+        return copy(from, to, mode);
+      });
+      try {
+        const fresh = await renderLocalTts(args);
+        expect(failures).toBeGreaterThan(0);
+        expect((await readFile(legacy)).readUInt32LE(24)).toBe(16000);
+        expect(await readFile(legacy)).toEqual(old);
+        expect((await readFile(args.output)).readUInt32LE(24)).toBe(24000);
+        expect(fresh).toMatchObject({ kind: "rendered", cacheNote: expect.stringContaining("store failed") });
+        await expect(renderLocalTts({ ...args, refreshCache: true })).rejects.toThrow("--refresh-cache");
+        expect(await readdir(args.cacheDir)).toEqual([path.basename(legacy)]);
+        const calls = f.calls();
+        expect(await renderLocalTts(low)).toMatchObject({ kind: "cache-hit", cachePath: legacy });
+        expect(await readFile(low.output)).toEqual(old);
+        expect(f.calls()).toBe(calls);
+      } finally { copies.mockRestore(); }
+    } finally { links.mockRestore(); await f.close(); }
+  });
+}
+
+test("a second reader cannot hit an incomplete migration without hard links", async () => {
+  const f = await fixture(0);
+  const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+  const copy = fs.copyFile;
+  try {
+    const { legacy, old, low } = await seedLegacyTake(f, false);
+    const other = path.join(f.dir, "reader.wav");
+    let copying = false;
+    let reader: Awaited<ReturnType<typeof renderLocalTts>> | undefined;
+    let winner: number | undefined;
+    const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
+      if (copying || from !== legacy || path.dirname(String(to)) !== low.cacheDir) return copy(from, to, mode);
+      copying = true;
+      await writeFile(to, old.subarray(0, 44), { flag: "wx" });
+      reader = await renderLocalTts({ ...low, output: other });
+      if (reader.kind === "cache-hit") winner = (await fs.stat(reader.cachePath)).ino;
+      await fs.appendFile(to, old.subarray(44));
+    });
+    try {
+      const first = await renderLocalTts(low);
+      expect(reader).toMatchObject({ kind: "cache-hit", bytes: old.length });
+      expect(await readFile(other)).toEqual(old);
+      expect((await receipt(other)).cacheKey).toBe(first.cacheKey);
+      if (winner === undefined) throw new Error("the second reader did not publish a cache entry");
+      expect((await fs.stat(path.join(low.cacheDir, `${first.cacheKey}.wav`))).ino).toBe(winner);
+      expect(await readFile(low.output)).toEqual(old);
+      expect(f.calls()).toBe(0);
+    } finally { copies.mockRestore(); }
+  } finally { links.mockRestore(); await f.close(); }
+});
+
+test("a dangling fallback link can preserve the old rate again before a default store", async () => {
+  const f = await fixture(0);
+  const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+  try {
+    const { args, low, legacy, old } = await seedLegacyTake(f, false);
+    const migrated = await renderLocalTts(low);
+    const current = path.join(args.cacheDir, `${migrated.cacheKey}.wav`);
+    const backing = await fs.readlink(current);
+    await fs.unlink(path.join(args.cacheDir, backing));
+    expect(await Bun.file(current).exists()).toBe(false);
+
+    expect(await renderLocalTts(args)).toMatchObject({ kind: "rendered", cacheNote: expect.stringContaining("MISS->frozen") });
+    expect((await readFile(legacy)).readUInt32LE(24)).toBe(24000);
+    expect((await renderLocalTts(low)).kind).toBe("cache-hit");
+    expect(await readFile(low.output)).toEqual(old);
+    expect((await renderLocalTts(args)).kind).toBe("cache-hit");
+    expect(f.calls()).toBe(1);
+  } finally { links.mockRestore(); await f.close(); }
+});
+
 test("legacy migration without hard links copies exclusively and keeps newer takes", async () => {
   const f = await fixture(0);
   const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
@@ -86,7 +184,7 @@ test("legacy migration without hard links copies exclusively and keeps newer tak
     await rename(current, legacy);
     const copy = fs.copyFile;
     const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
-      if (to === current) throw Object.assign(new Error("read only"), { code: "EROFS" });
+      if (from === legacy && path.dirname(String(to)) === args.cacheDir) throw Object.assign(new Error("read only"), { code: "EROFS" });
       return copy(from, to, mode);
     });
     try {
@@ -113,12 +211,12 @@ test("checked legacy hit stamps the original when link and copy both fail", asyn
     const base = computeContentHashKey({ spokenText: normalizeForSpeech(args.text),
       referenceAudioSha256: await hashReferenceClip(args.resolved.referenceClip),
       referenceText: args.resolved.referenceText, params: { takeChecks: args.takeChecks } });
-    const low = await renderLocalTts({ ...args, cache: false });
+    await renderLocalTts({ ...args, cache: false });
     const legacy = path.join(args.cacheDir, `${base}.wav`);
     await writeFile(legacy, await readFile(args.output));
     const copy = fs.copyFile;
     const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
-      if (to === path.join(args.cacheDir, `${low.cacheKey}.wav`)) throw new Error("copy unavailable");
+      if (from === legacy && path.dirname(String(to)) === args.cacheDir) throw new Error("copy unavailable");
       return copy(from, to, mode);
     });
     try {
@@ -342,6 +440,121 @@ for (const wrongHintedWord of [false, true]) {
         expect(f.calls()).toBe(1);
         expect((await receipt(f.args.output)).takeChecks.wordMatch.pass).toBe(true);
       }
+    } finally { await f.close(); }
+  });
+}
+
+async function previousCheckedTake(output: string, dir: string) {
+  const earlier = await fixture(0, 1, false, "Earlier take.");
+  const keepPiecesDir = path.join(dir, "previous");
+  try {
+    await renderLocalTts({ ...earlier.args, output, cache: false, sampleRate: 16000, keepPiecesDir,
+      recogniseTake: async () => [{ word: "Earlier", start: 0, end: 0.3 }, { word: "take", start: 0.3, end: 0.6 }] });
+  } finally { await earlier.close(); }
+  const paths = [output, `${output}.spoken.txt`, `${output}.cache.json`,
+    path.join(keepPiecesDir, "pieces.json"), path.join(keepPiecesDir, "piece-000.wav")];
+  return () => Promise.all(paths.map(async file => createHash("sha256").update(await readFile(file)).digest("hex")));
+}
+
+for (const step of ["pieces", "wav", "spoken", "receipt"] as const) {
+  test(`checked publication rolls back the whole previous take on a failed ${step} move`, async () => {
+    const f = await fixture(0);
+    try {
+      const { output } = f.args;
+      const snapshot = await previousCheckedTake(output, f.dir);
+      const previous = await snapshot();
+      const keepPiecesDir = path.join(f.dir, "next");
+      const initiallyEmpty = step === "spoken" || step === "receipt";
+      if (initiallyEmpty) await mkdir(keepPiecesDir);
+      const dest = { pieces: keepPiecesDir, wav: output, spoken: `${output}.spoken.txt`, receipt: `${output}.cache.json` };
+      let observed: { pieces: boolean; newWav: boolean; receipt: boolean } | undefined;
+      async function failOnce(to: unknown) {
+        if (to !== dest[step] || observed) return;
+        observed = {
+          pieces: await Bun.file(path.join(keepPiecesDir, "pieces.json")).exists(),
+          newWav: (await readFile(output).catch(() => undefined))?.readUInt32LE(24) === 24000,
+          receipt: await Bun.file(dest.receipt).exists(),
+        };
+        throw Object.assign(new Error(`blocked ${step} move`), { code: "EIO" });
+      }
+      const move = fs.rename, write = fs.writeFile;
+      const moves = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        await failOnce(to);
+        return move(from, to);
+      });
+      // The old runner wrote the spoken sidecar directly.
+      const writes = spyOn(fs, "writeFile").mockImplementation(async (to, data, options) => {
+        await failOnce(to);
+        return write(to, data, options);
+      });
+      const links = step === "receipt"
+        ? spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" })) : undefined;
+      try {
+        await expect(renderLocalTts({ ...f.args, cache: false, keepPiecesDir })).rejects.toThrow(`blocked ${step} move`);
+      } finally { links?.mockRestore(); writes.mockRestore(); moves.mockRestore(); }
+      expect(await snapshot()).toEqual(previous);
+      expect(observed).toEqual({ pieces: step !== "pieces", newWav: step === "spoken" || step === "receipt", receipt: step === "pieces" });
+      if (initiallyEmpty) expect(await readdir(keepPiecesDir)).toEqual([]);
+      else await expect(fs.lstat(keepPiecesDir)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await readdir(f.dir)).some(name => name.includes(".checks-"))).toBe(false);
+    } finally { await f.close(); }
+  });
+}
+
+test("checked publication protects the old take when someone fills the pieces directory during render", async () => {
+  const f = await fixture(0);
+  try {
+    const snapshot = await previousCheckedTake(f.args.output, f.dir);
+    const previous = await snapshot();
+    const keepPiecesDir = path.join(f.dir, "next");
+    const sentinel = path.join(keepPiecesDir, "keep.txt");
+    const recogniseTake = async (wav: string) => {
+      await mkdir(keepPiecesDir);
+      await writeFile(sentinel, "keep");
+      return f.args.recogniseTake!(wav);
+    };
+    await expect(renderLocalTts({ ...f.args, cache: false, keepPiecesDir, recogniseTake })).rejects.toThrow();
+    expect(await readFile(sentinel, "utf8")).toBe("keep");
+    expect(await snapshot()).toEqual(previous);
+  } finally { await f.close(); }
+});
+
+test("checked publication protects a directory at the receipt path and leaves no new take", async () => {
+  const f = await fixture(0);
+  try {
+    const { output } = f.args;
+    const keepPiecesDir = path.join(f.dir, "next");
+    const blocked = `${output}.cache.json`;
+    const sentinel = path.join(blocked, "keep.txt");
+    await mkdir(blocked);
+    await writeFile(sentinel, "keep");
+    await expect(renderLocalTts({ ...f.args, cache: false, keepPiecesDir })).rejects.toMatchObject({ code: "EISDIR" });
+    expect(await readFile(sentinel, "utf8")).toBe("keep");
+    for (const file of [output, `${output}.spoken.txt`, keepPiecesDir]) {
+      await expect(fs.lstat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  } finally { await f.close(); }
+});
+
+for (const blocked of ["", ".spoken.txt"]) {
+  test(`failed checked publication leaves the same pieces path available for retry (${blocked || "WAV"})`, async () => {
+    const f = await fixture(0);
+    try {
+      const output = path.join(f.dir, "blocked.wav");
+      const keepPiecesDir = path.join(f.dir, "nested", "pieces");
+      const args = { ...f.args, cache: false, keepPiecesDir };
+      const sentinel = path.join(output + blocked, "keep.txt");
+      await mkdir(output + blocked);
+      await writeFile(sentinel, "keep");
+      await expect(renderLocalTts({ ...args, output })).rejects.toMatchObject({ code: "EISDIR" });
+      expect(await readFile(sentinel, "utf8")).toBe("keep");
+      expect(await Bun.file(path.join(keepPiecesDir, "pieces.json")).exists()).toBe(false);
+      expect(await Bun.file(path.join(keepPiecesDir, "piece-000.wav")).exists()).toBe(false);
+
+      expect((await renderLocalTts(args)).kind).toBe("rendered");
+      expect((await receipt(args.output)).keptPieces).toEqual({ dir: keepPiecesDir, count: 1 });
+      expect(await readFile(path.join(keepPiecesDir, "piece-000.wav"))).toEqual(await readFile(args.output));
+      expect(await readFile(sentinel, "utf8")).toBe("keep");
     } finally { await f.close(); }
   });
 }
