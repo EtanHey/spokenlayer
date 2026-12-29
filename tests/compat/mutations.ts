@@ -177,21 +177,25 @@ async function invoke(row: MutationRow, cwd: string, reportFile?: string): Promi
   return { code, stdout, stderr, junit };
 }
 const xmlWindow = new Window();
-function namedResult(row: Extract<MutationRow, { kind: "named-test" }>, run: Run) {
-  if (!run.junit) return undefined;
+function testResults(row: MutationRow, run: Run) {
+  if (!run.junit) return [];
   const document = new xmlWindow.DOMParser().parseFromString(run.junit, "application/xml");
   if (document.documentElement?.tagName !== "testsuites" || document.querySelector("parsererror"))
     throw new Error(`Invalid JUnit report: ${row.name}`);
-  const matches = [...document.querySelectorAll("testcase")].filter(test => {
+  return [...document.querySelectorAll("testcase")].map(test => {
     const names = [test.getAttribute("name")];
     // The outermost testsuite is the file, not a describe scope.
     for (let parent = test.parentElement; parent?.parentElement?.tagName === "testsuite"; parent = parent.parentElement)
       names.unshift(parent.getAttribute("name"));
-    return names.join(" ") === row.testName;
+    const name = names.join(" ");
+    const result = test.querySelector("failure") ? "fail" : test.querySelector("skipped") ? "skipped" : "pass";
+    return { name, result, key: JSON.stringify([test.getAttribute("file"), name, test.getAttribute("line")]) };
   });
+}
+function namedResult(row: Extract<MutationRow, { kind: "named-test" }>, run: Run) {
+  const matches = testResults(row, run).filter(test => test.name === row.testName);
   if (matches.length > 1) throw new Error(`Named test is ambiguous: ${matches.length} matches: ${row.testName}`);
-  const test = matches[0];
-  return !test ? undefined : test.querySelector("failure") ? "fail" : test.querySelector("skipped") ? "skipped" : "pass";
+  return matches[0]?.result;
 }
 function caseResult(row: Extract<MutationRow, { kind: "conformance-case" }>, run: Run) {
   let parsed: unknown;
@@ -238,7 +242,7 @@ export async function runMutation(row: MutationRow, cwd = repo) {
   const logs = path.join(cwd, "docs.local/characterization");
   await mkdir(logs, { recursive: true });
   if (pending) throw new Error("Mutation rows must run serially");
-  const reportDir = row.kind === "named-test" ? await mkdtemp(path.join(logs, `junit-${row.name}-`)) : undefined;
+  const reportDir = row.kind !== "conformance-case" ? await mkdtemp(path.join(logs, `junit-${row.name}-`)) : undefined;
   pending = { file, original, reportDir };
   const run = async (suffix: string) => {
     const result = await invoke(row, cwd, reportDir ? path.join(reportDir, `${suffix}.xml`) : undefined);
@@ -256,6 +260,12 @@ export async function runMutation(row: MutationRow, cwd = repo) {
     // Check restored first so a missing test has an unambiguous diagnosis.
     verify(row, green, true);
     verify(row, red, false);
+    if (row.kind === "compat-pattern") {
+      const pattern = new RegExp(row.pattern);
+      const passed = new Set(testResults(row, green).filter(t => pattern.test(t.name) && t.result === "pass").map(t => t.key));
+      if (!testResults(row, red).some(t => t.result === "fail" && passed.has(t.key)))
+        throw new Error(`No selected test failed and then passed: ${row.name}`);
+    }
     const target = row.kind === "named-test" ? `; test ${row.testName}` : row.kind === "conformance-case" ? `; case ${row.caseId}` : "";
     process.stdout.write(`${row.name}: mutated FAIL (exit ${red.code}); restored PASS (exit ${green.code})${target}\n`);
   } finally {
