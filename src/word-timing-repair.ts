@@ -22,7 +22,7 @@ function scriptWordSources(script: string): Array<{ word: string; source: string
   return String(script || "")
     .trim()
     .split(/\s+/)
-    .map((source) => ({ word: source.replace(/^[^\w]+|[^\w.?!,;:]+$/g, ""), source }))
+    .map((source) => ({ word: source.replace(/^[^\p{L}\p{N}_]+|[^\p{L}\p{M}\p{N}_.?!,;:]+$/gu, ""), source }))
     .filter((item) => item.word);
 }
 
@@ -31,7 +31,7 @@ export function scriptWords(script: string): string[] {
 }
 
 function comparable(word: string): string {
-  return word.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return word.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
 }
 
 function roundSeconds(value: number): number {

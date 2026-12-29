@@ -147,7 +147,9 @@ export async function renderSegment(
     normalizeDuration(fallbackDurationSeconds) ??
     0;
 
-  let returnedTimings = shouldAssemble || !lastPayload ? [] : normalizeReturnedTimings(lastPayload);
+  const rawTimings = shouldAssemble || !lastPayload ? [] : normalizeReturnedTimings(lastPayload);
+  // Trimming can move every word, even when there is only one utterance.
+  let returnedTimings = shouldTrim ? [] : rawTimings;
   let timingSource: TimingSource = "voicelayer-qwen3";
   let timingUnavailableReason = "backend_did_not_return_word_timings";
   if (returnedTimings.length === 0 && config.word_timing_provider) {
@@ -176,7 +178,8 @@ export async function renderSegment(
     }
   }
   const spokenText = await readFile(spokenPath, "utf8");
-  if (returnedTimings.length > 0 && (displayText !== spokenText || (config.repair_word_timings ?? config.timing_backend === "whisper-cli"))) {
+  const estimateTrimmed = shouldTrim && rawTimings.length > 0 && measuredDuration > 0 && config.repair_word_timings === true;
+  if ((returnedTimings.length > 0 || estimateTrimmed) && (displayText !== spokenText || (config.repair_word_timings ?? config.timing_backend === "whisper-cli"))) {
     const repair = normalizeWordTimingsForScript(displayText, returnedTimings, measuredDuration, deriveSpeechAliases(segment.script, spokenText));
     returnedTimings = repair.words;
     if (repair.estimated) {

@@ -33,8 +33,21 @@ export interface ProfileSummary {
 type ProfileSource = "example" | "local" | "env";
 
 function stripComment(value: string): string {
-  const hashIndex = value.indexOf(" #");
-  return hashIndex === -1 ? value : value.slice(0, hashIndex);
+  const scalar = value.trimStart();
+  const quote = scalar[0];
+  if (quote !== '"' && quote !== "'") return scalar.replace(/\s+#.*$/, "");
+  for (let i = 1; i < scalar.length; i++) {
+    if (quote === '"' && scalar[i] === "\\") {
+      i++;
+    } else if (scalar[i] === quote) {
+      if (quote === "'" && scalar[i + 1] === "'") {
+        i++;
+        continue;
+      }
+      return scalar.slice(0, i + 1) + scalar.slice(i + 1).replace(/\s+#.*$/, "");
+    }
+  }
+  return scalar;
 }
 
 function cleanValue(value: string): string {

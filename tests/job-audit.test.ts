@@ -1,0 +1,195 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnChecked } from "./support/spawn.js";
+import { trimAudioSilence } from "../src/audio.js";
+
+import { renderSegment } from "../src/pipelines/job-render/index.js";
+import { normalizeWordTimingsForScript } from "../src/word-timing-repair.js";
+import { parseNarrationJob } from "../src/schema.js";
+import { createJobFromPayload, getStatusSummary, renderJob } from "../src/service.js";
+import { createBakeoffJobsFromFile } from "../src/bakeoff.js";
+import { listJobIds } from "../src/service.js";
+import { renderSegment as renderExternal } from "../src/renderers/external-command.js";
+import { parseProfilesYaml, qwenConfigFromProfile } from "../src/profiles.js";
+
+const temporaryDirs: string[] = [];
+async function scratch() {
+  const dir = await mkdtemp(join(tmpdir(), "job-render-"));
+  temporaryDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  for (const dir of temporaryDirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+test("tail trim preserves the final tone after an internal pause", async () => {
+  const dir = await scratch();
+  const raw = join(dir, "raw.wav");
+  const out = join(dir, "trimmed.mp3");
+  const tone = "aevalsrc=if(lt(t,4),sin(2*PI*220*t),between(t,4.5,4.9)*sin(2*PI*880*t)):d=5";
+  expect(spawnChecked(["ffmpeg", "-f", "lavfi", "-i", tone.replaceAll(",", "\\,"), raw], { timeout: 4000 }).exitCode).toBe(0);
+  await trimAudioSilence(raw, out);
+  const samples = spawnChecked(["ffmpeg", "-i", out, "-ss", "4.6", "-t", "0.2", "-f", "s16le", "-"], { timeout: 4000 });
+  expect(samples.exitCode).toBe(0);
+  expect(new Int16Array(samples.stdout.buffer, samples.stdout.byteOffset, samples.stdout.length / 2)
+    .some(value => value > 1000)).toBe(true);
+});
+
+
+test("trimmed timings come from the delivered audio", async () => {
+  const dir = await scratch();
+  const result = await renderSegment("one", { title: "One", script: "Hello" }, {
+    dataDir: dir, artifactsDir: dir,
+    fetch: async () => Response.json({
+      audio_b64: btoa("raw"),
+      words: [{ word: "Hello", start: 1, end: 1.4 }],
+    }),
+  }, {
+    auth_token: "fixture", reference_clip: join(dir, "fixture.wav"), reference_text: "Sample",
+    trim_silence: true, repair_word_timings: true,
+    audio_postprocessor: async ({ outputPath }) => writeFile(outputPath, "trimmed"),
+    audio_duration_probe: async () => 0.6,
+    word_timing_provider: async ({ audioPath }) => {
+      expect(await readFile(audioPath, "utf8")).toBe("trimmed");
+      return [{ index: 0, word: "Hello", start: 0.12, end: 0.52 }];
+    },
+  });
+  const { words } = await Bun.file(result.words_path).json();
+  expect(words[0].start).toBe(0.12);
+});
+
+
+test("mixed script repair retains non-Latin words", () => {
+  const words = ["Hello", "שלום", "world"].map((word, index) => ({ word, index, start: index, end: index + 1 }));
+  expect(normalizeWordTimingsForScript("Hello שלום world", words, 3).words).toEqual(words);
+});
+
+
+test("duplicate segment IDs fail before artifact paths collide", () => {
+  expect(() => parseNarrationJob({ voice_profile: "sample", segments: [
+    { id: "segment-2", title: "First", script: "One" },
+    { title: "Second", script: "Two" },
+  ] })).toThrow("Duplicate segment");
+});
+
+
+function createSample(dir: string, script = "First") {
+  return createJobFromPayload({
+    job_id: "sample", renderer: "external-command", voice_profile: "sample",
+    segments: [{ title: "Intro", script }],
+  }, dir);
+}
+
+function externalRender(dir: string, probe = async () => 1, code = 'require("node:fs").writeFileSync(process.argv[1], "audio")') {
+  return renderJob("sample", dir, { qwen: {}, external: {
+    command: process.execPath, args: ["-e", code, "{output_path}"], audio_duration_probe: probe,
+  } });
+}
+
+async function holdRender(dir: string) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const result = externalRender(dir, async () => {
+    entered.resolve();
+    await release.promise;
+    return 1;
+  });
+  await Promise.race([entered.promise, result.then(() => { throw new Error("missed gate"); })]);
+  return { result, release: release.resolve };
+}
+
+test("replacement job stays queued when an earlier render finishes", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  const held = await holdRender(dir);
+  try {
+    await createSample(dir, "Second");
+  } finally {
+    held.release();
+  }
+  const outcome = await held.result.catch((error: Error) => error);
+  const state = await getStatusSummary("sample", dir);
+  expect(state.status.status).toBe("queued");
+  expect(state.done || state.failed).toBe(false);
+  expect(state.manifest?.segments[0].script).toBe("Second");
+  expect(outcome).toBeInstanceOf(Error);
+});
+
+test("rerender clears terminal markers and previous results", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  await externalRender(dir);
+  const held = await holdRender(dir);
+  try {
+    const state = await getStatusSummary("sample", dir);
+    expect(state.status.status).toBe("rendering");
+    expect(state.done || state.failed).toBe(false);
+    expect(state.manifest?.segments).toEqual([]);
+  } finally {
+    held.release();
+    await held.result;
+  }
+});
+
+
+test("bakeoff rejects normalized collisions before creating jobs", async () => {
+  const dir = await scratch();
+  const spec = join(dir, "spec.json");
+  await writeFile(spec, JSON.stringify({
+    candidates: [{ id: "Host A", voice_profile: "first" }, { id: "host-a", voice_profile: "second" }],
+    segments: [{ title: "Intro", script: "Hello" }],
+  }));
+  await expect(createBakeoffJobsFromFile(spec, dir)).rejects.toThrow("Duplicate candidate");
+  expect(await listJobIds(dir)).toEqual([]);
+});
+
+test("no output cannot reuse an earlier recording", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  await externalRender(dir);
+  await createSample(dir, "Second");
+  await expect(externalRender(dir, undefined, "process.exit(0)")).rejects.toThrow("did not create expected audio");
+});
+
+
+test("timeout bounds a renderer that ignores SIGTERM", async () => {
+  const dir = await scratch();
+  const started = join(dir, "started");
+  const before = performance.now();
+  await expect(renderExternal("one", { id: "one", title: "One", script: "Hello" },
+    { dataDir: dir, artifactsDir: dir }, {
+      command: process.execPath, timeout_ms: 400,
+      args: ["-e", `
+        process.on("SIGTERM", () => {});
+        require("node:fs").writeFileSync(process.argv[1], "ready");
+        setTimeout(() => process.exit(0), 2200);
+      `, started],
+    })).rejects.toThrow("timed out");
+  expect(await readFile(started, "utf8")).toBe("ready");
+  expect(performance.now() - before).toBeLessThan(1600);
+});
+
+test("fractional word limit makes progress", () => {
+  const child = spawnChecked([process.execPath, "-e", `
+    import { utterancesV1 } from "./src/plan/index.ts";
+    console.log(utterancesV1("Hello", { pause_strategy: "punctuation", max_utterance_words: 0.5 })[0].text);
+  `], { timeout: 2000 });
+  expect(child.stdout.toString().trim()).toBe("Hello");
+});
+
+
+test("quoted hashes survive profile comments", () => {
+  for (const quote of ['"', "'"]) {
+    const [profile] = parseProfilesYaml(`profiles:
+  - id: sample
+    renderer: voicelayer-qwen3
+    render:
+      reference_text: ${quote}Fix #42 today${quote} # comment
+      model: basic # comment
+`);
+    expect(qwenConfigFromProfile(profile)).toMatchObject({ reference_text: "Fix #42 today", model: "basic" });
+  }
+});
