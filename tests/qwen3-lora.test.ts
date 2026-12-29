@@ -468,3 +468,26 @@ test("copied clips keep their transcripts across duplicate names within and betw
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("reusing a run without evaluation rows omits old validation codes", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    writeFileSync(input.python_bin, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+    const evalPath = path.join(dir, "eval.csv");
+    writeFileSync(evalPath, "clip.wav|validation");
+    await prepareQwen3LoraDataset({ ...input, eval_metadata_csv: evalPath });
+    const codes = path.join(input.output_dir, "val_with_codes.jsonl");
+    writeFileSync(codes, "{}\n");
+    const script = path.join(input.output_dir, "train-qwen3-lora.sh");
+    const args = async () => (await Bun.$`bash ${script}`.quiet().text()).split("\n");
+    expect(await args()).toContain("--val_jsonl");
+    await prepareQwen3LoraDataset(input);
+    expect(await args()).not.toContain("--val_jsonl");
+    writeFileSync(evalPath, "missing.wav|missing");
+    await prepareQwen3LoraDataset({ ...input, eval_metadata_csv: evalPath });
+    expect(await args()).not.toContain("--val_jsonl");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

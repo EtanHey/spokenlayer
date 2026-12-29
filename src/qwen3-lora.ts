@@ -905,9 +905,9 @@ LORA_ALPHA="\${LORA_ALPHA:-${loraAlpha}}"
 LORA_DROPOUT="\${LORA_DROPOUT:-${loraDropout}}"
 LORA_BIAS="\${LORA_BIAS:-none}"
 LORA_TARGET_MODULES="\${LORA_TARGET_MODULES:-q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj}"
-VAL_ARGS=()
-if [[ -s "$VAL_JSONL" ]]; then
-  VAL_ARGS=(--val_jsonl "$VAL_JSONL")
+set --
+if [[ -s "$VAL_RAW_JSONL" && -s "$VAL_JSONL" ]]; then
+  set -- --val_jsonl "$VAL_JSONL"
 fi
 
 "$PYTHON_BIN" "$QWEN_DIR/finetuning/sft_12hz_lora.py" \\
@@ -928,7 +928,7 @@ fi
   --lora_dropout "$LORA_DROPOUT" \\
   --lora_bias "$LORA_BIAS" \\
   --lora_target_modules "$LORA_TARGET_MODULES" \\
-  "\${VAL_ARGS[@]}"
+  "$@"
 `,
     "utf8",
   );
