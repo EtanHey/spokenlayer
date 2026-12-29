@@ -18,3 +18,27 @@ test("tail trim preserves the final tone after an internal pause", async () => {
   expect(new Int16Array(samples.stdout.buffer, samples.stdout.byteOffset, samples.stdout.length / 2)
     .some(value => value > 1000)).toBe(true);
 });
+
+import { renderSegment } from "../src/pipelines/job-render/index.js";
+
+test("trimmed timings come from the delivered audio", async () => {
+  const dir = await scratch();
+  const result = await renderSegment("one", { title: "One", script: "Hello" }, {
+    dataDir: dir, artifactsDir: dir,
+    fetch: async () => Response.json({
+      audio_b64: btoa("raw"),
+      words: [{ word: "Hello", start: 1, end: 1.4 }],
+    }),
+  }, {
+    auth_token: "fixture", reference_clip: join(dir, "fixture.wav"), reference_text: "Sample",
+    trim_silence: true, repair_word_timings: true,
+    audio_postprocessor: async ({ outputPath }) => writeFile(outputPath, "trimmed"),
+    audio_duration_probe: async () => 0.6,
+    word_timing_provider: async ({ audioPath }) => {
+      expect(await readFile(audioPath, "utf8")).toBe("trimmed");
+      return [{ index: 0, word: "Hello", start: 0.12, end: 0.52 }];
+    },
+  });
+  const { words } = await Bun.file(result.words_path).json();
+  expect(words[0].start).toBe(0.12);
+});
