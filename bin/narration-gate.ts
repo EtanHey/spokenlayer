@@ -404,15 +404,14 @@ interface ScriptSegment {
 }
 
 /**
- * Parse narration up to the next heading, divider or end of file. Without
- * a closing delimiter, a table or blockquote starts the final block's footer.
+ * Parse narration up to the next heading, divider or end of file.
+ * Table and quote lines can occur between narration lines.
  */
 function parseScriptSegments(scriptText: string): ScriptSegment[] {
   const re = /##\s+Segment\s+(c\d+[qa])\b[^\n]*\n([\s\S]*?)(?=\n##\s|\n---|$)/g;
   const segments: ScriptSegment[] = [];
   for (let m = re.exec(scriptText); m; m = re.exec(scriptText)) {
-    const body = re.lastIndex === scriptText.length ? m[2].split(/^[|>]/m, 1)[0] : m[2];
-    const text = body.trim();
+    const text = m[2].replace(/^[ \t]*[|>].*$/gm, "").trim();
     if (text.length > 0) segments.push({ id: m[1], text });
   }
   return segments;

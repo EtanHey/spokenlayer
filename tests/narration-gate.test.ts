@@ -191,10 +191,28 @@ for (const [written, cues, expected] of [
   });
 }
 
+for (const body of [
+  "Start.\n| Heading |\n| --- |\n| Value |\nEnd.",
+  "Start.\n> Aside\nEnd.",
+  "Start.\n| First |\nEnd.\n| Second |",
+  "Start.\nEnd.\n| Last |",
+  "Start.\nEnd.\n> Aside",
+  "Start.\nEnd.",
+]) {
+  test(`last segment checks all narration in ${JSON.stringify(body)}`, () => {
+    const script = `## Segment c1q\n${body}`;
+    expect(checkDisplay(tinyHtml("Start. End.", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Start.", []), script).status).toBe("FAIL");
+  });
+}
+
 for (const footer of ["| Voice | Role |", "> Credits"]) {
   test(`last segment excludes footer ${footer}`, () => {
     const script = `## Segment c1q\nQuestion?\n## Segment c1a\nAnswer.\n${footer}\nMore metadata`;
-    expect(checkDisplay(tinyHtml("Question? Answer.", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Question? Answer. More metadata", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Question? Answer.", []), script).status).toBe("FAIL");
+    const marked = script.replace("More metadata", "> More metadata");
+    expect(checkDisplay(tinyHtml("Question? Answer.", []), marked).status).toBe("PASS");
     expect(checkDisplay(tinyHtml("Question?", []), script).status).toBe("FAIL");
   });
 }
