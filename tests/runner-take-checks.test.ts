@@ -72,6 +72,83 @@ test("legacy rate proof: an unqualified cache entry hits at its WAV rate", async
   } finally { await f.close(); }
 });
 
+async function seedLegacyTake(f: Awaited<ReturnType<typeof fixture>>, checked: boolean) {
+  if (!checked) f.args.takeChecks = undefined;
+  const args = { ...f.args, cacheDir: path.join(f.dir, "rates") };
+  await mkdir(args.cacheDir);
+  const legacy = path.join(args.cacheDir, `${await frozenKey(f)}.wav`);
+  // One second at 16 kHz, with a 44-byte PCM header.
+  const old = tone(270, 2 / 3);
+  old.writeUInt32LE(16000, 24);
+  old.writeUInt32LE(32000, 28);
+  await writeFile(legacy, old);
+  return { args, legacy, old, low: { ...args, sampleRate: 16000 } };
+}
+
+for (const checked of [false, true]) {
+  test(`a failed legacy copy spares the only take on a default miss and refresh (checked=${checked})`, async () => {
+    const f = await fixture(0);
+    const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+    const copy = fs.copyFile;
+    try {
+      const { args, legacy, old, low } = await seedLegacyTake(f, checked);
+      let failures = 0;
+      const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
+        if (from === legacy && path.dirname(String(to)) === args.cacheDir) {
+          failures++;
+          await writeFile(to, old.subarray(0, 44), { flag: "wx" });
+          throw Object.assign(new Error("copy failed"), { code: "EIO" });
+        }
+        return copy(from, to, mode);
+      });
+      try {
+        const fresh = await renderLocalTts(args);
+        expect(failures).toBeGreaterThan(0);
+        expect((await readFile(legacy)).readUInt32LE(24)).toBe(16000);
+        expect(await readFile(legacy)).toEqual(old);
+        expect((await readFile(args.output)).readUInt32LE(24)).toBe(24000);
+        expect(fresh).toMatchObject({ kind: "rendered", cacheNote: expect.stringContaining("store failed") });
+        await expect(renderLocalTts({ ...args, refreshCache: true })).rejects.toThrow("--refresh-cache");
+        expect(await readdir(args.cacheDir)).toEqual([path.basename(legacy)]);
+        const calls = f.calls();
+        expect(await renderLocalTts(low)).toMatchObject({ kind: "cache-hit", cachePath: legacy });
+        expect(await readFile(low.output)).toEqual(old);
+        expect(f.calls()).toBe(calls);
+      } finally { copies.mockRestore(); }
+    } finally { links.mockRestore(); await f.close(); }
+  });
+}
+
+test("a second reader cannot hit an incomplete migration without hard links", async () => {
+  const f = await fixture(0);
+  const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+  const copy = fs.copyFile;
+  try {
+    const { legacy, old, low } = await seedLegacyTake(f, false);
+    const other = path.join(f.dir, "reader.wav");
+    let copying = false;
+    let reader: Awaited<ReturnType<typeof renderLocalTts>> | undefined;
+    let winner: number | undefined;
+    const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
+      if (copying || from !== legacy || path.dirname(String(to)) !== low.cacheDir) return copy(from, to, mode);
+      copying = true;
+      await writeFile(to, old.subarray(0, 44), { flag: "wx" });
+      reader = await renderLocalTts({ ...low, output: other });
+      if (reader.kind === "cache-hit") winner = (await fs.stat(reader.cachePath)).ino;
+      await fs.appendFile(to, old.subarray(44));
+    });
+    try {
+      const first = await renderLocalTts(low);
+      expect(reader).toMatchObject({ kind: "cache-hit", bytes: old.length });
+      expect(await readFile(other)).toEqual(old);
+      expect((await receipt(other)).cacheKey).toBe(first.cacheKey);
+      expect((await fs.stat(path.join(low.cacheDir, `${first.cacheKey}.wav`))).ino).toBe(winner);
+      expect(await readFile(low.output)).toEqual(old);
+      expect(f.calls()).toBe(0);
+    } finally { copies.mockRestore(); }
+  } finally { links.mockRestore(); await f.close(); }
+});
+
 test("legacy migration without hard links copies exclusively and keeps newer takes", async () => {
   const f = await fixture(0);
   const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
@@ -86,7 +163,7 @@ test("legacy migration without hard links copies exclusively and keeps newer tak
     await rename(current, legacy);
     const copy = fs.copyFile;
     const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
-      if (to === current) throw Object.assign(new Error("read only"), { code: "EROFS" });
+      if (from === legacy && path.dirname(String(to)) === args.cacheDir) throw Object.assign(new Error("read only"), { code: "EROFS" });
       return copy(from, to, mode);
     });
     try {
@@ -113,12 +190,12 @@ test("checked legacy hit stamps the original when link and copy both fail", asyn
     const base = computeContentHashKey({ spokenText: normalizeForSpeech(args.text),
       referenceAudioSha256: await hashReferenceClip(args.resolved.referenceClip),
       referenceText: args.resolved.referenceText, params: { takeChecks: args.takeChecks } });
-    const low = await renderLocalTts({ ...args, cache: false });
+    await renderLocalTts({ ...args, cache: false });
     const legacy = path.join(args.cacheDir, `${base}.wav`);
     await writeFile(legacy, await readFile(args.output));
     const copy = fs.copyFile;
     const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
-      if (to === path.join(args.cacheDir, `${low.cacheKey}.wav`)) throw new Error("copy unavailable");
+      if (from === legacy && path.dirname(String(to)) === args.cacheDir) throw new Error("copy unavailable");
       return copy(from, to, mode);
     });
     try {
