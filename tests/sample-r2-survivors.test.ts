@@ -164,16 +164,23 @@ test("sample 30: the fake renderer estimates max(words, 1) / 2.5 seconds and spa
   };
   try {
     const durations: number[] = [];
-    for (const segment of job.segments) {
+    const expectedWords = [
+      ["one", "two", "three", "four", "five"],
+      ["a", "b", "c", "d", "e", "f", "g"],
+      ["[segment]", "has", "no", "script", "text"],
+    ];
+    for (const [i, segment] of job.segments.entries()) {
       const result = await renderFakeSegment(segment.id, segment, job, {
         artifactsDir: path.join(dataDir, "artifacts"),
         dataDir,
       });
       durations.push(result.duration_seconds);
       const words = JSON.parse(readFileSync(result.words_path, "utf8")).words;
-      const unit = result.duration_seconds / words.length;
+      const expected = expectedWords[i]!;
+      expect(words.map((entry: { word: string }) => entry.word)).toEqual(expected);
+      const unit = result.duration_seconds / expected.length;
       expect(words.map((word: { start: number; end: number }) => [word.start, word.end])).toEqual(
-        words.map((_: unknown, index: number) => [Number((unit * index).toFixed(3)), Number((unit * (index + 1)).toFixed(3))]),
+        expected.map((_, index) => [Number((unit * index).toFixed(3)), Number((unit * (index + 1)).toFixed(3))]),
       );
     }
     // 5 words -> 2 s; 7 words -> 2.8 s; no words -> max(0, 1) / 2.5 = 0.4 s.
