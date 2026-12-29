@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { resolveWithinRoot } from "../path-safety.js";
 
 import { probeAudioDurationSeconds } from "../audio.js";
@@ -119,11 +119,15 @@ export async function renderSegment(
   }
 
   const normalizedScript = normalizeForSpeech(segment.script);
-  const artifactsRoot = resolveWithinRoot(options.artifactsDir, "segments", segmentId);
+  let artifactsRoot = resolveWithinRoot(options.artifactsDir, "segments", segmentId);
   const outputExt = safeOutputExt(config.output_ext);
+  await mkdir(artifactsRoot, { recursive: true });
+  // Keep previous takes and their sidecars together. A rerun must supply its own output.
+  if (await fileExists(resolveWithinRoot(artifactsRoot, `${segmentId}.${outputExt}`))) {
+    artifactsRoot = await mkdtemp(resolveWithinRoot(artifactsRoot, "take-"));
+  }
   const audioPath = resolveWithinRoot(artifactsRoot, `${segmentId}.${outputExt}`);
   const wordsPath = resolveWithinRoot(artifactsRoot, "words.json");
-  await mkdir(artifactsRoot, { recursive: true });
   const referenceText: string =
     config.reference_text !== undefined
       ? config.reference_text

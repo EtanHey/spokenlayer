@@ -132,3 +132,11 @@ test("bakeoff rejects normalized collisions before creating jobs", async () => {
   await expect(createBakeoffJobsFromFile(spec, dir)).rejects.toThrow("Duplicate candidate");
   expect(await listJobIds(dir)).toEqual([]);
 });
+
+test("no output cannot reuse an earlier recording", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  await externalRender(dir);
+  await createSample(dir, "Second");
+  await expect(externalRender(dir, undefined, "process.exit(0)")).rejects.toThrow("did not create expected audio");
+});
