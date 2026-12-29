@@ -58,9 +58,13 @@ test(name, async () => {
       session.send({ protocol: "nl.engine/1", type: "narrate", request_id: "custody-request", idempotency_key: "custody-key", use: "read",
         input: { text: "Moss", format: "plain" }, voice: { profile: "synthetic", require_clone: false, fallback: "none" }, delivery: "pieces" });
       for (let tick = 0; tick < 40; tick++) await clock.advance(1);
-      for (const edge of ["spawned", "exited"] as const) session.send({ protocol: "nl.engine/1", type: "player_feedback", session_id: "session-1-1",
-        player_instance_id: "custody-player", control_epoch: 1, piece_index: count - 1, edge, t_mono_ms: clock.monotonic(),
-        ...(edge === "exited" ? { exit: { status: "completed", stopped_at_ms: count } } : {}) });
+      const edges = mode === "complete" ? ["spawned", "first_sample", "exited"] as const : ["spawned", "exited"] as const;
+      for (let index = mode === "complete" ? 0 : count - 1; index < count; index++) {
+        for (const edge of edges) session.send({ protocol: "nl.engine/1", type: "player_feedback", session_id: "session-1-1",
+          player_instance_id: "custody-player", control_epoch: 1, piece_index: index, edge, t_mono_ms: clock.monotonic(),
+          ...(edge === "exited" ? { exit: { status: "completed", stopped_at_ms: index + 1 } } : {}) });
+      }
+      if (mode === "complete") expect(events.find(e => e.type === "outcome")).toMatchObject({ playback: { reason: "completed" } });
       await session.shutdown(100);
       for (let tick = 0; tick < 16; tick++) await Promise.resolve();
       const outcomes = events.filter((e): e is Message<"outcome"> => e.type === "outcome");
