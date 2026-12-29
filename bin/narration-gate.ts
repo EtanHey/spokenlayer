@@ -413,7 +413,7 @@ interface ScriptSegment {
  * separators, and the voice-mapping table are NOT, so they are never compared.
  */
 function parseScriptSegments(scriptText: string): ScriptSegment[] {
-  const re = /##\s+Segment\s+(c\d+[qa])\b[^\n]*\n([\s\S]*?)(?=\n##\s|\n---)/g;
+  const re = /##\s+Segment\s+(c\d+[qa])\b[^\n]*\n([\s\S]*?)(?=\n##\s|\n---|$)/g;
   const segments: ScriptSegment[] = [];
   for (let m = re.exec(scriptText); m; m = re.exec(scriptText)) {
     const text = m[2].trim();

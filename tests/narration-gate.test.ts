@@ -671,3 +671,10 @@ test("scriptTokenCount counts authored display tokens", () => {
   expect(scriptTokenCount("She ships cmux")).toBe(3);
   expect(scriptTokenCount("Hello there world.")).toBe(3);
 });
+
+test("--script checks the last narration block at EOF", () => {
+  const script = "## Segment c1q\nWhich day?\n## Segment c1a\nTuesday.";
+  const result = checkDisplay(tinyHtml("Which day?", []), script);
+  expect(result.status).toBe("FAIL");
+  expect(result.lines.join("\n")).toContain("MISSING: c1a");
+});
