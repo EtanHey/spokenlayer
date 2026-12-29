@@ -554,7 +554,10 @@ for (const authority of ["host", "engine"] as const) for (const ruling of [78, 7
   });
 
 test("resync R83-87: one connection snapshot, fresh plans and current delivered words, immutable domains", () => {
-  let s = run(accepted(2, "host"), piece(), feedback("first_sample"));
+  const delivered = piece();
+  if (delivered.kind !== "backend" || delivered.result.kind !== "piece") throw Error("fixture");
+  delivered.result.piece.words = [{ index: 0, start_ms: 2, end_ms: 8, timing: "measured" }];
+  let s = run(accepted(2, "host"), delivered, feedback("first_sample"));
   const queued = acceptance(); if (queued.kind !== "accept") throw Error("fixture");
   s = run(s, { ...queued, identity: { ...identity, session_id: "queued" }, request: { ...request, idempotency_key: "queued", request_id: "queued" },
     current: { ...current, session_id: "queued" }, plan: { ...queued.plan, session_id: "queued" } });
