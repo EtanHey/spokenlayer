@@ -187,6 +187,25 @@ for (const [question, answer] of [
   });
 }
 
+for (const [question, answer, cues, expected] of [
+  ["3", "–5", ["3", "–5"], "PASS"],
+  ["3–", "5", ["3–", "5"], "PASS"],
+  ["3", "–5", ["3-5"], "PASS"],
+  ["3 –", "5 seats", ["3 – 5 seats"], "PASS"],
+  ["3", "-5", ["3", "–5"], "PASS"],
+  ["3", "–5", ["3", "Score", "–5"], "PASS"],
+  ["3–", "5", ["3–", "5", "Later 3–"], "PASS"],
+  ["3", "–5", ["3", "–6"], "FAIL"],
+  ["3–", "5", ["3–", "50"], "FAIL"],
+  ["3", "–5", ["3", "–5.6"], "FAIL"],
+] as const) {
+  test(`range at a segment edge: ${question} / ${answer} as ${cues.join(" | ")} should ${expected}`, () => {
+    const script = `## Segment c1q\n${question}\n## Segment c1a\n${answer}`;
+    const html = JSON.stringify({ cues: cues.map(text => ({ text })) });
+    expect(checkDisplay(html, script).status).toBe(expected);
+  });
+}
+
 for (const length of [2, 26]) {
   test(`display tolerates dash typography but preserves words and numbers at length ${length}`, () => {
     const prefix = "word ".repeat(length - 2);
@@ -253,6 +272,42 @@ test("display consumes distinct segments in script order across cues", () => {
 test("segment matching cannot consume a fragment of a changed range or word", () => {
   expect(checkDisplay(tinyHtml("3–50", []), "## Segment c1q\n3-5").status).toBe("FAIL");
   expect(checkDisplay(tinyHtml("unwell - known", []), "## Segment c1q\nwell-known").status).toBe("FAIL");
+});
+
+for (const [script, cue, expected] of [
+  ["I can", "I can’t", "FAIL"],
+  ["I can", "I can't", "FAIL"],
+  ["esprit", "l’esprit", "FAIL"],
+  ["3-5", "3–5.6", "FAIL"],
+  ["3-5.", "3–5.6", "FAIL"],
+  ["5", "2.5", "FAIL"],
+  ["5", "5,000", "FAIL"],
+  ["000", "5,000", "FAIL"],
+  ["3", "3:15", "FAIL"],
+  ["15", "3:15", "FAIL"],
+  ["3-5", "3–5,5", "FAIL"],
+  ["5", "5, 6 and 7", "PASS"],
+  ["at 3", "at 3: five seats", "PASS"],
+  ["3-5", "3–5, then 9", "PASS"],
+  ["5,000", "5,000", "PASS"],
+  ["3:15", "3:15", "PASS"],
+  ["We left at 3,", "We left at 3, as planned.", "PASS"],
+  ["We left at 3:", "We left at 3: the train was late.", "PASS"],
+  ["I can", "‘I can’ she said.", "PASS"],
+  ["I can", "'I can'", "PASS"],
+  ["3-5", "3–5.", "PASS"],
+  ["I can", "I can’t today. I can tomorrow.", "PASS"],
+] as const) {
+  test(`segment boundary: ${script} in ${cue} should ${expected}`, () => {
+    expect(checkDisplay(tinyHtml(cue, []), `## Segment c1q\n${script}`).status).toBe(expected);
+  });
+}
+
+test("segment boundary: a comma introducing a spaced list can start the next segment", () => {
+  const script = "## Segment c1q\nScore 3\n## Segment c1a\n, 5 more";
+  expect(checkDisplay(tinyHtml("Score 3, 5 more", []), script).status).toBe("PASS");
+  const html = JSON.stringify({ cues: [{ text: "Score 3" }, { text: ", 5 more" }] });
+  expect(checkDisplay(html, script).status).toBe("PASS");
 });
 
 test("repeated narration requires a second occurrence", () => {
