@@ -49,3 +49,12 @@ test("mixed script repair retains non-Latin words", () => {
   const words = ["Hello", "שלום", "world"].map((word, index) => ({ word, index, start: index, end: index + 1 }));
   expect(normalizeWordTimingsForScript("Hello שלום world", words, 3).words).toEqual(words);
 });
+
+import { parseNarrationJob } from "../src/schema.js";
+
+test("duplicate segment IDs fail before artifact paths collide", () => {
+  expect(() => parseNarrationJob({ voice_profile: "sample", segments: [
+    { id: "segment-2", title: "First", script: "One" },
+    { title: "Second", script: "Two" },
+  ] })).toThrow("Duplicate segment");
+});

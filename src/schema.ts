@@ -160,6 +160,7 @@ export function parseNarrationJob(raw: unknown): NormalizedNarrationJob {
     throw new Error("segments must be a non-empty array");
   }
 
+  const segmentIds = new Set<string>();
   const segments: NormalizedNarrationSegment[] = segmentsRaw.map(
     (segment, index) => {
       if (
@@ -176,6 +177,8 @@ export function parseNarrationJob(raw: unknown): NormalizedNarrationJob {
         throw new Error(`segments[${index}] requires title and script`);
       }
       const id = parsePathId(data.id === undefined ? `segment-${index + 1}` : data.id, "segment_id");
+      if (segmentIds.has(id)) throw new Error(`Duplicate segment ID: ${id}`);
+      segmentIds.add(id);
       const durationRaw = data.duration_seconds;
       const duration =
         typeof durationRaw === "number" &&
