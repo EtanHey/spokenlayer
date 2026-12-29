@@ -20,7 +20,7 @@ function cleanPositive(value: number | undefined, fallback: number): number {
 }
 
 function cleanWordLimit(value: number | undefined): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
     ? Math.floor(value)
     : DEFAULT_MAX_UTTERANCE_WORDS;
 }

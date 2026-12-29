@@ -159,3 +159,11 @@ test("timeout bounds a renderer that ignores SIGTERM", async () => {
   expect(await readFile(started, "utf8")).toBe("ready");
   expect(performance.now() - before).toBeLessThan(1600);
 });
+
+test("fractional word limit makes progress", () => {
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { utterancesV1 } from "./src/plan/index.ts";
+    console.log(utterancesV1("Hello", { pause_strategy: "punctuation", max_utterance_words: 0.5 })[0].text);
+  `], { timeout: 300, killSignal: "SIGKILL" });
+  expect(child.stdout.toString().trim()).toBe("Hello");
+});
