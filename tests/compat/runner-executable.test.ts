@@ -7,6 +7,33 @@ import { LOCAL_TTS_RENDER_VERSION } from "../../src/pipelines/local-tts/take-cac
 import corpus from "./fixtures/corpus.json";
 import { fixture, spawnChecked, golden, wrappers, runner, argvLog, stderrClass, digest, stableArgv, assertRootProfile, repo, tool, defaultsProfile, measureWav, type Mode, runnerArgs as argsFor, compatProfile as profile } from "./harness.js";
 const exists = (file: string) => access(file).then(() => true, () => false);
+test("named profile uses explicit endpoint and auth file independently", async () => {
+  const f = await fixture();
+  const alternate = await fixture();
+  try {
+    await defaultsProfile(f, {});
+    const base = ["--text", "Hello", "--output", path.join(f.root, "out.wav"),
+      "--reference", "compat-defaults", "--no-cache"];
+    const auth = path.join(alternate.root, "auth");
+    await writeFile(auth, "alternate-fixture");
+    for (const overrideFile of [false, true]) for (const overrideUrl of [false, true]) {
+      const selected = overrideUrl ? alternate : f;
+      const before = selected.requests.length;
+      const result = await runner(f, [...base, ...(overrideUrl ? ["--daemon-url", alternate.url] : []),
+        ...(overrideFile ? ["--auth-token-file", auth] : [])]);
+      expect(result.code).toBe(0);
+      expect(selected.requests.length).toBe(before + 1);
+      const request = selected.requests.at(-1) as { headers: { authorization: string } };
+      expect(request.headers.authorization === (overrideFile ? "Bearer alternate-fixture" : "Bearer synthetic-token")).toBe(true);
+    }
+    expect(f.requests.length).toBe(2);
+    expect(alternate.requests.length).toBe(2);
+    const missing = await runner(f, [...base, "--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token"]);
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("missing-flag-token");
+  } finally { await alternate.close(); await f.close(); }
+});
+
 test("runner executable goldens: direct reference, named profile, cache, real tool argv", async () => {
   const f = await fixture();
   try {
@@ -14,7 +41,7 @@ test("runner executable goldens: direct reference, named profile, cache, real to
     const results = [];
     for (const text of corpus) for (const named of [false, true]) {
       const args = argsFor(f, text, named ? "compat-voice" : undefined);
-      if (named) args.push("--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token");
+      if (named) args.unshift("--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token");
       const start = f.requests.length;
       const result = await runner(f, args);
       expect(result.code, result.stderr).toBe(0);
@@ -125,7 +152,7 @@ for (const mode of ["http", "malformed", "timeout"] satisfies Mode[]) for (const
     } finally { await f.close(); }
   }, 30000);
 }
-test("named profile keeps absent-field flags and overrides them when daemon and token are set", async () => {
+test("named profile supplies endpoint and auth only when flags are absent", async () => {
   const cli = await fixture(); const selected = await fixture();
   try {
     await wrappers(cli.root); await profile(cli);
@@ -140,7 +167,12 @@ test("named profile keeps absent-field flags and overrides them when daemon and 
     await writeFile(file, full.replace(cli.url, selected.url).replace(`${cli.root}/auth`, `${selected.root}/auth`));
     const overridden = await runner(cli, args);
     expect(overridden.code, overridden.stderr).toBe(0);
-    expect(cli.requests).toHaveLength(1); expect(selected.requests).toHaveLength(1);
+    expect(cli.requests).toHaveLength(2); expect(selected.requests).toHaveLength(0);
+    expect(cli.requests[1]).toMatchObject({ url: `${cli.url}/synthesize`, headers: { authorization: "Bearer synthetic-token" } });
+    const profileOnly = await runner(cli, ["--text", "Hello", "--output", path.join(cli.root, "out.wav"),
+      "--reference", "compat-voice", "--no-cache"]);
+    expect(profileOnly.code, profileOnly.stderr).toBe(0);
+    expect(cli.requests).toHaveLength(2); expect(selected.requests).toHaveLength(1);
     expect(selected.requests[0]).toMatchObject({ url: `${selected.url}/synthesize`, headers: { authorization: "Bearer profile-token" } });
     expect(JSON.parse(await readFile(path.join(cli.root, "out.wav.cache.json"), "utf8")).cacheEnabled).toBe(false);
   } finally { await cli.close(); await selected.close(); }

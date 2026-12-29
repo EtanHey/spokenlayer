@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawnChecked } from "./support/spawn.js";
 
 import {
   checkDisplay,
+  runGate,
   extractDisplay,
   parseScriptSegments,
   decideTone,
@@ -145,6 +150,45 @@ test("parseScriptSegments: only `## Segment cNx` blocks, never frontmatter/separ
   expect(segments.some((s) => s.text.includes("blockquote"))).toBe(false);
   expect(segments.some((s) => s.text.includes("Voice profile"))).toBe(false);
 });
+
+test("--script matches the full segment across cues and rejects a changed or missing middle", () => {
+  const words = Array.from({ length: 25 }, (_, i) => `item${i + 1}`);
+  const script = `## Segment c1q\n${words.join(" ")}\n---`;
+  const display = (middle: string) => JSON.stringify({
+    cues: [
+      { text: words.slice(0, 12).join(" ") },
+      { text: middle },
+      { text: words.slice(13).join(" ") },
+    ],
+  });
+  expect(checkDisplay(display("  ITEM13\n"), script).status).toBe("PASS");
+  expect(checkDisplay(display("changed"), script).status).toBe("FAIL");
+  expect(checkDisplay(display(""), script).status).toBe("FAIL");
+});
+
+for (const [written, cues, expected] of [
+  ["now—then", ["now—", "then"], "PASS"],
+  ["Mary-Kate", ["Mary-", "Kate"], "PASS"],
+  ["don't", ["don’t"], "PASS"],
+  ["now—then", ["now—"], "FAIL"],
+  ["now—then", ["now—", "later"], "FAIL"],
+] as const) {
+  test(`display punctuation: ${written} as ${cues.join(" | ")} should ${expected}`, () => {
+    const start = "one two three four five six seven eight nine ten eleven twelve";
+    const end = "a b c d e f g h i j k l";
+    const script = `## Segment c1q\n${start} ${written} ${end}\n---`;
+    const display = JSON.stringify({ cues: [start, ...cues, end].map(text => ({ text })) });
+    expect(checkDisplay(display, script).status).toBe(expected);
+  });
+}
+
+for (const footer of ["| Voice | Role |", "> Credits"]) {
+  test(`last segment excludes footer ${footer}`, () => {
+    const script = `## Segment c1q\nQuestion?\n## Segment c1a\nAnswer.\n${footer}\nMore metadata`;
+    expect(checkDisplay(tinyHtml("Question? Answer.", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Question?", []), script).status).toBe("FAIL");
+  });
+}
 
 test("--script segment presence: a substituted segment word fails the gate", () => {
   // Display faithfully shows c1q but NOT c1a (substituted text).
@@ -599,6 +643,28 @@ const cleanAligned: TimingWord[] = [
   { word: "aligned", start: 1.2, end: 2.0 },
 ];
 
+test("TIMING fails a missing first start in words.json", async () => {
+  const job = await mkdtemp(path.join(os.tmpdir(), "timing-"));
+  try {
+    const dir = path.join(job, "segments", "c1q");
+    await mkdir(dir, { recursive: true });
+    const html = path.join(job, "index.html");
+    await writeFile(html, tinyHtml("Hello moon", []));
+    await writeFile(path.join(job, "job.json"), JSON.stringify({ segments: [{ id: "c1q", script: "Hello moon" }] }));
+    const audio = spawnChecked(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+      "-t", "1", path.join(dir, "silent.mp3")], { timeout: 5000 });
+    expect(audio.exitCode).toBe(0);
+    const timing = async (start?: number) => {
+      await writeFile(path.join(dir, "words.json"), JSON.stringify([
+        { word: "Hello", start, end: 0.3 }, { word: "moon", start: 0.4, end: 1 },
+      ]));
+      return (await runGate(parseArgs(["--html", html, "--job", job]))).find(r => r.name.startsWith("TIMING"));
+    };
+    expect((await timing(0))?.status).toBe("PASS");
+    expect((await timing())?.status).toBe("FAIL");
+  } finally { await rm(job, { recursive: true, force: true }); }
+});
+
 test("decideTiming GREEN: clean aligned set passes all sub-checks", () => {
   const v = decideTiming(cleanAligned, 4, 2.0);
   expect(v.pass).toBe(true);
@@ -670,4 +736,11 @@ test("decideTiming RED: timings overrun past the audio duration", () => {
 test("scriptTokenCount counts authored display tokens", () => {
   expect(scriptTokenCount("She ships cmux")).toBe(3);
   expect(scriptTokenCount("Hello there world.")).toBe(3);
+});
+
+test("--script checks the last narration block at EOF", () => {
+  const script = "## Segment c1q\nWhich day?\n## Segment c1a\nTuesday.";
+  const result = checkDisplay(tinyHtml("Which day?", []), script);
+  expect(result.status).toBe("FAIL");
+  expect(result.lines.join("\n")).toContain("MISSING: c1a");
 });

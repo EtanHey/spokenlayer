@@ -86,9 +86,9 @@ test("runner output audio: executable corpus, direct and named profile", async (
     const runs: Run[] = [];
     corpus.forEach((text, i) => {
       runs.push({ run: `corpus[${i}] direct`, text, args: runnerArgs(f, text) });
-      // Same flags as the executable golden: the named profile's daemon and token win over them.
+      // Same repeated flags as the executable golden. The last explicit values win.
       runs.push({ run: `corpus[${i}] profile`, text, comma: 0.22, atempo: 1,
-        args: [...runnerArgs(f, text, "compat-voice"), "--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token"] });
+        args: ["--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token", ...runnerArgs(f, text, "compat-voice")] });
     });
     await outputGolden("runner-output-corpus", await measureRuns(f, runs));
   } finally { await f.close(); }

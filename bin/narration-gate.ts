@@ -353,10 +353,7 @@ function checkDisplay(
   }
 
   // Optional: assert each parsed SCRIPT SEGMENT's narration appears in the
-  // display. Segment-aware: we parse the `.md` with the same shape the build
-  // uses (## Segment cNx blocks), so frontmatter/blockquotes, `---` separators,
-  // and the voice-mapping table are never compared — only narration that the
-  // cinema actually renders.
+  // display. Compare the narration blocks, excluding script metadata.
   if (scriptText !== undefined) {
     const segments = parseScriptSegments(scriptText);
     if (segments.length === 0) {
@@ -370,7 +367,7 @@ function checkDisplay(
       const displayNorm = normalizeForCompare(texts.join(" "));
       const missing: string[] = [];
       for (const seg of segments) {
-        if (!segmentPresentInDisplay(seg.text, displayNorm)) {
+        if (!displayNorm.includes(normalizeForCompare(seg.text))) {
           missing.push(`${seg.id}: ${truncate(seg.text, 72)}`);
         }
       }
@@ -407,16 +404,15 @@ interface ScriptSegment {
 }
 
 /**
- * Parse `## Segment cNx ...` narration blocks out of the episode `.md`, mirroring
- * exactly how the cinema build extracts narration. Only these blocks are ever
- * rendered into the teleprompter; frontmatter/blockquotes (`>`), `---`
- * separators, and the voice-mapping table are NOT, so they are never compared.
+ * Parse narration up to the next heading, divider or end of file. Without
+ * a closing delimiter, a table or blockquote starts the final block's footer.
  */
 function parseScriptSegments(scriptText: string): ScriptSegment[] {
-  const re = /##\s+Segment\s+(c\d+[qa])\b[^\n]*\n([\s\S]*?)(?=\n##\s|\n---)/g;
+  const re = /##\s+Segment\s+(c\d+[qa])\b[^\n]*\n([\s\S]*?)(?=\n##\s|\n---|$)/g;
   const segments: ScriptSegment[] = [];
   for (let m = re.exec(scriptText); m; m = re.exec(scriptText)) {
-    const text = m[2].trim();
+    const body = re.lastIndex === scriptText.length ? m[2].split(/^[|>]/m, 1)[0] : m[2];
+    const text = body.trim();
     if (text.length > 0) segments.push({ id: m[1], text });
   }
   return segments;
@@ -430,31 +426,10 @@ function parseScriptSegments(scriptText: string): ScriptSegment[] {
  * substitutions.
  */
 function normalizeForCompare(value: string): string {
-  return value.toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-/**
- * Robust presence test for a segment's narration inside the normalized display.
- * First tries a full normalized-substring match; if that is too brittle (e.g.
- * the build splits text across separate `text:` fields), falls back to checking
- * a representative slice — the first ~12 and last ~12 words appear, in order.
- */
-function segmentPresentInDisplay(
-  segText: string,
-  displayNorm: string,
-): boolean {
-  const segNorm = normalizeForCompare(segText);
-  if (segNorm.length === 0) return true;
-  if (displayNorm.includes(segNorm)) return true;
-
-  const words = segNorm.split(" ").filter((w) => w.length > 0);
-  const slice = 12;
-  const head = words.slice(0, slice).join(" ");
-  const tail = words.slice(Math.max(0, words.length - slice)).join(" ");
-  const headIdx = displayNorm.indexOf(head);
-  if (headIdx === -1) return false;
-  const tailIdx = displayNorm.indexOf(tail, headIdx);
-  return tailIdx >= headIdx;
+  return value.toLowerCase()
+    .replace(/’/g, "'")
+    .replace(/([\p{L}\p{N}][-–—])\s+(?=[\p{L}\p{N}])/gu, "$1")
+    .replace(/\s+/g, " ").trim();
 }
 
 // ---- ffmpeg helpers --------------------------------------------------------
@@ -1655,7 +1630,7 @@ export function decideTiming(
   let firstBadSpanIndex = -1;
   for (let i = 0; i < words.length; i += 1) {
     const span = words[i].end - words[i].start;
-    if (span < 0 || span > TIMING_MAX_WORD_SPAN_S) {
+    if (!Number.isFinite(span) || span < 0 || span > TIMING_MAX_WORD_SPAN_S) {
       firstBadSpanIndex = i;
       break;
     }

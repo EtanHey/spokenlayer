@@ -1,5 +1,6 @@
-import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { writeFile, mkdir, stat, rename, copyFile, cp, mkdtemp, rm, readFile, link } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
@@ -17,7 +18,7 @@ import { applyBreathingInPlace, planBreathingPieces } from "./breathing.js";
 import { loudnessNormalizeInPlace } from "./loudness.js";
 import { hashReferenceClip, hashTakeWav, computeContentHashKey, readTakeChecksVersion, TAKE_CHECKS_VERSION, writeTakeCacheReceipt,
   writeTakeChecksVersion, type CacheKeyParams } from "./take-cache.js";
-import { assertKeepPiecesDir, keepPieces } from "./keep-pieces.js";
+import { assertKeepPiecesDir, keepPieces, wavSamples } from "./keep-pieces.js";
 
 export interface ResolvedLocalTtsVoice extends CacheKeyParams {
   referenceClip: string;
@@ -51,6 +52,45 @@ export type LocalTtsRenderResult =
   | { kind: "rendered"; cacheKey: string; bytes: number; atempoNote: string; breathingNote: string; loudnessNote: string; cacheNote: string; piecesNote: string };
 
 const PIECES_ON_HIT = "cache hit: no pieces were rendered";
+
+function rateKey(base: string, rate: number): string {
+  return rate === 24000 ? base : createHash("sha256").update(`${base}:${rate}`).digest("hex");
+}
+
+// Old keys had no rate. Preserve the WAV and its digest-bound checks before
+// the default rate can reclaim that path. Never overwrite a newer take.
+async function preserveLegacyRate(args: LocalTtsRenderOptions, base: string): Promise<number | undefined> {
+  const dir = args.cacheDir;
+  const wav = path.join(dir, `${base}.wav`);
+  if (!existsSync(wav)) return undefined;
+  const sampleRate = await wavSamples(wav).then(info => info.sampleRate, () => undefined);
+  if (!sampleRate) {
+    if (args.refreshCache) return undefined;
+    if (args.takeChecks) throw new TakeCheckError("cached WAV has no readable sample rate; no retry performed");
+    // Unchecked legacy entries without a readable header retain default-only reuse.
+    return 24000;
+  }
+  if (sampleRate !== 24000) {
+    const key = rateKey(base, sampleRate);
+    for (const suffix of [".wav", ".checks.json"]) {
+      const from = path.join(dir, base + suffix);
+      const to = path.join(dir, key + suffix);
+      try {
+        await link(from, to);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EEXIST" || code === "ENOENT") break;
+        try {
+          await copyFile(from, to, constants.COPYFILE_EXCL);
+        } catch {
+          // A read-only cache can still serve the original at its own rate.
+          break;
+        }
+      }
+    }
+  }
+  return sampleRate;
+}
 
 /** Decode any audio file to mono float samples at `rate`; throws on any decode failure. */
 function decodeMono(file: string, rate: number): Float32Array {
@@ -105,7 +145,7 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
     colonPauseSeconds: resolved.colonPauseSeconds,
     takeChecks: args.takeChecks,
   };
-  const cacheKey = computeContentHashKey({
+  const baseKey = computeContentHashKey({
     spokenText,
     referenceAudioSha256,
     referenceText: resolved.referenceText,
@@ -114,9 +154,15 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
     model: resolved.model,
     params: cacheParams,
   });
+  const cacheKey = rateKey(baseKey, args.sampleRate);
   const cachePath = path.join(cacheDir, `${cacheKey}.wav`);
-  if (args.cache && !args.refreshCache && existsSync(cachePath)) {
-    await copyFile(cachePath, output);
+  const legacyRate = args.cache && (cacheKey === baseKey || !existsSync(cachePath))
+    ? await preserveLegacyRate(args, baseKey) : undefined;
+  const hitPath = legacyRate === args.sampleRate && !existsSync(cachePath)
+    ? path.join(cacheDir, `${baseKey}.wav`) : cachePath;
+  if (args.cache && !args.refreshCache && existsSync(hitPath)
+    && (cacheKey !== baseKey || legacyRate === args.sampleRate)) {
+    await copyFile(hitPath, output);
     const hitInfo = await stat(output).catch(() => undefined);
     if (!hitInfo || hitInfo.size === 0) {
       throw new RunnerFailure(`cache HIT but frozen WAV is empty or unreadable: ${cachePath}`);
@@ -128,7 +174,7 @@ async function renderUnchecked(args: LocalTtsRenderOptions, referenceAudioSha256
     const keptPieces = keepPiecesDir === undefined ? undefined : { dir: keepPiecesDir, count: 0, skipped: PIECES_ON_HIT };
     await writeTakeCacheReceipt(output, cacheKey, { cacheEnabled: args.cache, keptPieces });
     const piecesNote = keptPieces ? ` pieces=skipped(${PIECES_ON_HIT})` : "";
-    return { kind: "cache-hit", cacheKey, cachePath, bytes: hitInfo.size, piecesNote };
+    return { kind: "cache-hit", cacheKey, cachePath: hitPath, bytes: hitInfo.size, piecesNote };
   }
 
   const audioBuf = await synthesize({
@@ -310,7 +356,7 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
     for (;;) {
       // The existing synthesis path sends a fresh request; the backend supplies variance (no seed API).
       let result = await renderUnchecked({ ...args, output, keepPiecesDir: pieces,
-        cache: args.cache && !refresh && evidence.attempts === 0 && evidence.failures.length === 0, refreshCache: false }, referenceAudioSha256, false);
+        cache: args.cache && evidence.attempts === 0 && evidence.failures.length === 0, refreshCache: refresh }, referenceAudioSha256, false);
       key = result.cacheKey;
       let source: "cache" | "render" = result.kind === "cache-hit" ? "cache" : "render";
       if (source === "render") evidence.attempts++;
@@ -318,7 +364,8 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
       // without its pieces), else re-judged whole below and recorded as current once kept.
       let stampChecks = source === "render";
       if (source === "cache") {
-        const recordedVersion = await readTakeChecksVersion(args.cacheDir, key, output);
+        const stampKey = result.kind === "cache-hit" ? path.basename(result.cachePath, ".wav") : key;
+        const recordedVersion = await readTakeChecksVersion(args.cacheDir, stampKey, output);
         if (recordedVersion === null || recordedVersion < TAKE_CHECKS_VERSION) {
           const remake = hasJoins(await readFile(`${output}.spoken.txt`, "utf8"), args.resolved);
           evidence.cachedChecks = { recordedVersion, currentVersion: TAKE_CHECKS_VERSION, action: remake ? "re-made" : "re-judged" };
@@ -452,10 +499,16 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
           await rename(tmp, cachePath);
         }
         // Bind the record to our checked candidate even if another writer replaces the cache WAV.
-        if (cacheAccepted && stampChecks) await writeTakeChecksVersion(args.cacheDir, key, output);
+        if (cacheAccepted && stampChecks) {
+          const stampKey = result.kind === "cache-hit" ? path.basename(result.cachePath, ".wav") : key;
+          await writeTakeChecksVersion(args.cacheDir, stampKey, output);
+        }
+        if (args.keepPiecesDir && existsSync(pieces)) {
+          await mkdir(path.dirname(args.keepPiecesDir), { recursive: true });
+          await rename(pieces, args.keepPiecesDir);
+        }
         await rename(output, args.output);
         await writeFile(`${args.output}.spoken.txt`, await readFile(`${output}.spoken.txt`));
-        if (args.keepPiecesDir && existsSync(pieces)) await rename(pieces, args.keepPiecesDir);
         const keptPieces = args.keepPiecesDir === undefined ? undefined : source === "cache"
           ? { dir: args.keepPiecesDir, count: 0, skipped: PIECES_ON_HIT }
           : { dir: args.keepPiecesDir, count: JSON.parse(await readFile(path.join(args.keepPiecesDir, "pieces.json"), "utf8")).pieces.length };
@@ -465,7 +518,7 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
         await writeTakeCacheReceipt(args.output, key, { cacheEnabled: cacheAccepted,
           refreshed: args.refreshCache && cacheAccepted, keptPieces, takeChecks: evidence });
         const pitchNote = evidence.pitchNote ? ` pitch=${evidence.pitchNote}` : "";
-        return result.kind === "cache-hit" ? { ...result, cachePath,
+        return result.kind === "cache-hit" ? { ...result,
           piecesNote: (keptPieces ? ` pieces=skipped(${PIECES_ON_HIT})` : "") + pitchNote }
           : { ...result, cacheNote: cacheAccepted ? ` cache checked->frozen key=${key}` : evidence.wordMatch?.keptBest ? " cache skipped: kept best word-mismatch take" : "",
             piecesNote: (keptPieces ? ` pieces=${keptPieces.count} kept in ${args.keepPiecesDir}` : "") + pitchNote };

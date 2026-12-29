@@ -328,8 +328,8 @@ async function resolveReference(args: Args): Promise<{
       `voice profile "${ref}" has no reference text (reference_text / reference_text_path) — refusing (fail-closed)`,
     );
   }
-  if (cfg.daemon_url) daemonUrl = cfg.daemon_url;
-  if (cfg.auth_token_file) authTokenFile = cfg.auth_token_file;
+  if (!args.daemonUrl && cfg.daemon_url) daemonUrl = cfg.daemon_url;
+  if (!args.authTokenFile && cfg.auth_token_file) authTokenFile = cfg.auth_token_file;
 
   return {
     referenceClip: resolvedClip,

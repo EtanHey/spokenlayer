@@ -1,5 +1,6 @@
 import { spawnChecked } from "./support/spawn.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -49,6 +50,112 @@ async function fixture(failures: number, seconds = 1, vary = false, text = "Hell
   return { args, dir, calls: () => calls, async close() { server.stop(true); await rm(dir, { recursive: true, force: true }); } };
 }
 const receipt = async (output: string) => JSON.parse(await readFile(`${output}.cache.json`, "utf8"));
+
+test("legacy rate proof: an unqualified cache entry hits at its WAV rate", async () => {
+  const f = await fixture(0);
+  try {
+    const base = computeContentHashKey({ spokenText: normalizeForSpeech(f.args.text),
+      referenceAudioSha256: await hashReferenceClip(f.args.resolved.referenceClip),
+      referenceText: f.args.resolved.referenceText, params: {} });
+    for (const sampleRate of [16000, 24000]) {
+      const cacheDir = path.join(f.dir, "old-" + sampleRate);
+      await mkdir(cacheDir);
+      const args = { ...f.args, cacheDir, sampleRate, takeChecks: undefined };
+      await renderLocalTts({ ...args, cache: false });
+      await writeFile(path.join(cacheDir, `${base}.wav`), await readFile(args.output));
+      const calls = f.calls();
+      const result = await renderLocalTts(args);
+      expect(result.kind).toBe("cache-hit");
+      expect((await readFile(args.output)).readUInt32LE(24)).toBe(sampleRate);
+      expect(f.calls()).toBe(calls);
+    }
+  } finally { await f.close(); }
+});
+
+test("legacy migration without hard links copies exclusively and keeps newer takes", async () => {
+  const f = await fixture(0);
+  const links = spyOn(fs, "link").mockRejectedValue(Object.assign(new Error("unsupported"), { code: "ENOTSUP" }));
+  try {
+    const args = { ...f.args, cacheDir: path.join(f.dir, "rates"), takeChecks: undefined };
+    const low = { ...args, sampleRate: 16000 };
+    const first = await renderLocalTts(low);
+    const old = await readFile(args.output);
+    const base = (await renderLocalTts({ ...args, cache: false })).cacheKey;
+    const legacy = path.join(args.cacheDir, `${base}.wav`);
+    const current = path.join(args.cacheDir, `${first.cacheKey}.wav`);
+    await rename(current, legacy);
+    const copy = fs.copyFile;
+    const copies = spyOn(fs, "copyFile").mockImplementation(async (from, to, mode) => {
+      if (to === current) throw Object.assign(new Error("read only"), { code: "EROFS" });
+      return copy(from, to, mode);
+    });
+    try {
+      const hit = await renderLocalTts(low);
+      expect(hit).toMatchObject({ kind: "cache-hit", cachePath: legacy });
+      expect(await readFile(args.output)).toEqual(old);
+    } finally { copies.mockRestore(); }
+    expect((await renderLocalTts(low)).kind).toBe("cache-hit");
+    expect(links).toHaveBeenCalled();
+    expect(await readFile(current)).toEqual(old);
+    const newer = Buffer.from(old);
+    newer[newer.length - 1] ^= 1;
+    await writeFile(current, newer);
+    expect((await renderLocalTts(args)).kind).toBe("rendered");
+    expect(await readFile(current)).toEqual(newer);
+  } finally { links.mockRestore(); await f.close(); }
+});
+
+test("unchecked opaque legacy bytes still hit at the default rate", async () => {
+  const f = await fixture(0);
+  try {
+    const args = { ...f.args, takeChecks: undefined };
+    const { cacheKey } = await renderLocalTts(args);
+    await writeFile(path.join(args.cacheDir, `${cacheKey}.wav`), "frozen-wave");
+    expect((await renderLocalTts(args)).kind).toBe("cache-hit");
+    expect(await readFile(args.output, "utf8")).toBe("frozen-wave");
+  } finally { await f.close(); }
+});
+
+test("a legacy non-default WAV survives a default render", async () => {
+  const f = await fixture(0);
+  try {
+    const args = { ...f.args, cacheDir: path.join(f.dir, "rates") };
+    const oldKey = computeContentHashKey({ spokenText: normalizeForSpeech(args.text),
+      referenceAudioSha256: await hashReferenceClip(args.resolved.referenceClip),
+      referenceText: args.resolved.referenceText, params: { takeChecks: args.takeChecks } });
+    const low = { ...args, sampleRate: 16000 };
+    const original = await renderLocalTts({ ...low, cache: false });
+    const bytes = await readFile(args.output);
+    await mkdir(args.cacheDir);
+    await writeFile(path.join(args.cacheDir, `${oldKey}.wav`), bytes);
+    await writeTakeChecksVersion(args.cacheDir, oldKey);
+    const fresh = await renderLocalTts(args);
+    expect(fresh.kind).toBe("rendered");
+    expect(fresh.cacheKey).toBe(oldKey);
+    expect((await readFile(args.output)).readUInt32LE(24)).toBe(24000);
+    expect(await readTakeChecksVersion(args.cacheDir, original.cacheKey)).toBe(TAKE_CHECKS_VERSION);
+    expect((await renderLocalTts(low)).kind).toBe("cache-hit");
+    expect(await readFile(args.output)).toEqual(bytes);
+    expect(await readTakeChecksVersion(args.cacheDir, original.cacheKey)).toBe(TAKE_CHECKS_VERSION);
+    expect(f.calls()).toBe(2);
+  } finally { await f.close(); }
+});
+
+test("take cache separates sample rates and retains both takes", async () => {
+  const f = await fixture(0);
+  try {
+    const args = { ...f.args, cacheDir: path.join(f.dir, "rates"), takeChecks: undefined };
+    const first = await renderLocalTts(args);
+    const other = await renderLocalTts({ ...args, sampleRate: 16000 });
+    expect((await readFile(args.output)).readUInt32LE(24)).toBe(16000);
+    expect(other.cacheKey).not.toBe(first.cacheKey);
+    for (const sampleRate of [24000, 16000]) {
+      expect((await renderLocalTts({ ...args, sampleRate })).kind).toBe("cache-hit");
+      expect((await readFile(args.output)).readUInt32LE(24)).toBe(sampleRate);
+    }
+    expect(f.calls()).toBe(2);
+  } finally { await f.close(); }
+});
 
 async function fakeWhisper(dir: string, transcripts: string[][]) {
   const home = await realpath(dir);
@@ -212,6 +319,21 @@ for (const wrongHintedWord of [false, true]) {
     } finally { await f.close(); }
   });
 }
+
+test("checked render publishes pieces under missing parents with the matching receipt", async () => {
+  const f = await fixture(0);
+  try {
+    const { output } = f.args;
+    await writeFile(output, "old output");
+    await writeFile(`${output}.cache.json`, "old receipt");
+    const dir = path.join(f.dir, "missing", "parts");
+    const result = await renderLocalTts({ ...f.args, keepPiecesDir: dir });
+    expect(await receipt(output)).toMatchObject({ cacheKey: result.cacheKey, keptPieces: { dir, count: 1 } });
+    const manifest = JSON.parse(await readFile(path.join(dir, "pieces.json"), "utf8"));
+    expect(manifest.pieces).toHaveLength(1);
+    expect(await readFile(path.join(dir, manifest.pieces[0].file))).toEqual(await readFile(output));
+  } finally { await f.close(); }
+});
 
 test("failed takes retry fresh requests, publish only the passing take and keep its pieces", async () => {
   const f = await fixture(2);
