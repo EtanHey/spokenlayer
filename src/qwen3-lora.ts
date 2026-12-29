@@ -279,6 +279,7 @@ async function writeJsonlFromMetadata(args: {
   refAudio: string;
   outputPath: string;
   outputAudioDir?: string;
+  copiedNames: Set<string>;
   skipped: Qwen3LoraSkippedRow[];
 }): Promise<number> {
   const rows = parseMetadata(
@@ -302,7 +303,14 @@ async function writeJsonlFromMetadata(args: {
     let audioPath = sourceAudio;
     if (args.outputAudioDir) {
       await mkdir(args.outputAudioDir, { recursive: true });
-      audioPath = path.join(args.outputAudioDir, path.basename(row.audio_file));
+      const { base, name, ext } = path.parse(sourceAudio);
+      let filename = base;
+      // Both splits share one folder, including on case-insensitive volumes.
+      for (let suffix = 2; args.copiedNames.has(filename.normalize().toLowerCase()); suffix++) {
+        filename = `${name}-${suffix}${ext}`;
+      }
+      args.copiedNames.add(filename.normalize().toLowerCase());
+      audioPath = path.join(args.outputAudioDir, filename);
       await copyFile(sourceAudio, audioPath, constants.COPYFILE_FICLONE).catch(
         () => copyFile(sourceAudio, audioPath),
       );
@@ -778,12 +786,14 @@ export async function prepareQwen3LoraDataset(
     ? path.join(outputDir, "audio")
     : undefined;
   const skipped: Qwen3LoraSkippedRow[] = [];
+  const copiedNames = new Set<string>();
   const trainCount = await writeJsonlFromMetadata({
     metadataPath: trainMetadata,
     clipsDir,
     refAudio,
     outputPath: trainRawJsonl,
     outputAudioDir: audioOutDir,
+    copiedNames,
     skipped,
   });
   const evalCount = evalMetadata
@@ -793,6 +803,7 @@ export async function prepareQwen3LoraDataset(
         refAudio,
         outputPath: evalRawJsonl,
         outputAudioDir: audioOutDir,
+        copiedNames,
         skipped,
       })
     : 0;

@@ -424,3 +424,47 @@ test("Qwen3 LoRA preflight asserts upstream label-shift and text_projection fixe
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+function prepareFixture(dir: string) {
+  const input = {
+    train_metadata_csv: path.join(dir, "train.csv"),
+    clips_dir: dir,
+    ref_audio: path.join(dir, "ref.wav"),
+    output_dir: path.join(dir, "run"),
+    python_bin: path.join(dir, "probe"),
+    qwen_dir: dir,
+  };
+  writeFileSync(input.ref_audio, "reference");
+  writeFileSync(path.join(dir, "clip.wav"), "clip");
+  writeFileSync(input.train_metadata_csv, "clip.wav|clip");
+  return input;
+}
+
+test("copied clips keep their transcripts across duplicate names within and between splits", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    for (const name of ["first", "second", "eval"]) {
+      mkdirSync(path.join(dir, name));
+      writeFileSync(path.join(dir, name, "001.wav"), name);
+    }
+    writeFileSync(input.train_metadata_csv, "first/001.wav|first\nsecond/001.wav|second\nclip.wav|clip");
+    const evalPath = path.join(dir, "eval.csv");
+    writeFileSync(evalPath, "eval/001.wav|eval");
+    const run = await prepareQwen3LoraDataset({
+      ...input, copy_audio: true, eval_metadata_csv: evalPath,
+    });
+    const contents = [];
+    for (const file of [run.train_raw_jsonl, run.eval_raw_jsonl]) {
+      for (const line of (await Bun.file(file).text()).trim().split("\n")) {
+        const { audio, text } = JSON.parse(line);
+        expect(path.dirname(audio)).toBe(path.join(input.output_dir, "audio"));
+        if (text === "clip") expect(path.basename(audio)).toBe("clip.wav");
+        contents.push([text, await Bun.file(audio).text()]);
+      }
+    }
+    expect(contents).toEqual(["first", "second", "clip", "eval"].map(name => [name, name]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
