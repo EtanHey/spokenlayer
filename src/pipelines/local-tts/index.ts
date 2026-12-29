@@ -489,9 +489,12 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
         }
         // Bind the record to our checked candidate even if another writer replaces the cache WAV.
         if (cacheAccepted && stampChecks) await writeTakeChecksVersion(args.cacheDir, key, output);
+        if (args.keepPiecesDir && existsSync(pieces)) {
+          await mkdir(path.dirname(args.keepPiecesDir), { recursive: true });
+          await rename(pieces, args.keepPiecesDir);
+        }
         await rename(output, args.output);
         await writeFile(`${args.output}.spoken.txt`, await readFile(`${output}.spoken.txt`));
-        if (args.keepPiecesDir && existsSync(pieces)) await rename(pieces, args.keepPiecesDir);
         const keptPieces = args.keepPiecesDir === undefined ? undefined : source === "cache"
           ? { dir: args.keepPiecesDir, count: 0, skipped: PIECES_ON_HIT }
           : { dir: args.keepPiecesDir, count: JSON.parse(await readFile(path.join(args.keepPiecesDir, "pieces.json"), "utf8")).pieces.length };

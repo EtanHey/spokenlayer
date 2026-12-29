@@ -275,6 +275,21 @@ for (const wrongHintedWord of [false, true]) {
   });
 }
 
+test("checked render publishes pieces under missing parents with the matching receipt", async () => {
+  const f = await fixture(0);
+  try {
+    const { output } = f.args;
+    await writeFile(output, "old output");
+    await writeFile(`${output}.cache.json`, "old receipt");
+    const dir = path.join(f.dir, "missing", "parts");
+    const result = await renderLocalTts({ ...f.args, keepPiecesDir: dir });
+    expect(await receipt(output)).toMatchObject({ cacheKey: result.cacheKey, keptPieces: { dir, count: 1 } });
+    const manifest = JSON.parse(await readFile(path.join(dir, "pieces.json"), "utf8"));
+    expect(manifest.pieces).toHaveLength(1);
+    expect(await readFile(path.join(dir, manifest.pieces[0].file))).toEqual(await readFile(output));
+  } finally { await f.close(); }
+});
+
 test("failed takes retry fresh requests, publish only the passing take and keep its pieces", async () => {
   const f = await fixture(2);
   try {
