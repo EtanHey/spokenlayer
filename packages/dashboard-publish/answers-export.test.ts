@@ -33,13 +33,19 @@ test('note-only card text attaches in page order and counts notes without decisi
  expect(result.markdown).toContain("Owner's text (verbatim JSON)");
  expect(result.markdown).toContain('free-text notes on 1 cards');
  expect(result.markdown.indexOf('Synthetic opening (note card)')).toBeLessThan(result.markdown.indexOf('Synthetic choice (decision)'));
- for (const key of ['intro-free','intro-notes','intro-checks']) expect(result.markdown.indexOf('key `'+key+'`')).toBeLessThan(result.markdown.indexOf('### 2.'));
+ const card = result.markdown.split('### 1.')[1]?.split('### 2.')[0];
+ expect(card).toContain('Synthetic opening (note card)');
+ for (const [key, text] of [['intro-free','Synthetic opening text'],['intro-notes','Extra note'],['intro-checks','Checklist note']]) {
+   expect(card).toContain('key `'+key+'`');
+   expect(card).toContain(text);
+ }
 });
 test('empty note-card probe stays under its card without counting a note', () => {
  const result = renderRows([row('intro-free',null), row('intro-notes','')]);
  expect(result.counts.synthetic.notesCards).toBe(0);
  expect(result.unmatched).toBe(0);
  expect(result.markdown).toContain("empty (the publisher's probe uses this key)");
+ expect(result.markdown).toContain('key `intro-free`');
  expect(result.markdown.indexOf('key `intro-free`')).toBeLessThan(result.markdown.indexOf('### 2.'));
 });
 test('decision with note and no selected option counts as note only', () => {
