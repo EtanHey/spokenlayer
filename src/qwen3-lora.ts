@@ -730,8 +730,8 @@ export function normalizeQwen3LoraPrepareInput(
     torch_dtype: optionalString(raw, "torch_dtype"),
     lora_rank: optionalPositiveNumber(raw, "lora_rank"),
     lora_alpha: optionalPositiveNumber(raw, "lora_alpha"),
-    lora_dropout: optionalPositiveNumber(raw, "lora_dropout"),
-    lora_scale: optionalPositiveNumber(raw, "lora_scale"),
+    lora_dropout: raw.lora_dropout === 0 ? 0 : optionalPositiveNumber(raw, "lora_dropout"),
+    lora_scale: raw.lora_scale === 0 ? 0 : optionalPositiveNumber(raw, "lora_scale"),
   };
 }
 

@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import {
   preflightQwen3LoraRun,
   prepareQwen3LoraDataset,
+  prepareQwen3LoraDatasetFromFile,
 } from "../src/qwen3-lora.js";
 
 function createTempDir(): string {
@@ -439,6 +440,23 @@ function prepareFixture(dir: string) {
   writeFileSync(input.train_metadata_csv, "clip.wav|clip");
   return input;
 }
+
+test("LoRA file config preserves explicit zero dropout and scale", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    const config = path.join(dir, "config.json");
+    writeFileSync(config, JSON.stringify({ ...input, lora_dropout: 0, lora_scale: 0 }));
+    await prepareQwen3LoraDatasetFromFile(config);
+    const lines = (await Bun.file(path.join(input.output_dir, "qwen3-lora.env")).text()).split("\n");
+    expect(lines.filter(line => /^LORA_(DROPOUT|SCALE)=/.test(line))).toEqual([
+      "LORA_DROPOUT=0",
+      "LORA_SCALE=0",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("copied clips keep their transcripts across duplicate names within and between splits", async () => {
   const dir = createTempDir();
