@@ -246,7 +246,7 @@ audio tooling and use Whisper token timestamps for teleprompter word timing when
 available. Set `pause_strategy: punctuation` to synthesize shorter utterances and
 insert real silence at sentence and comma boundaries instead of relying on prompt
 text such as bracketed pause instructions. For cloned-voice adapters, enable
-`trim_silence: true` and `repair_word_timings: true` to remove long generated
+`trim_silence: true` and `repair_word_timings: true` to keep sound after pauses, trim only silent
 tails and fall back from bad Whisper word timestamps to script-based timings.
 Use a moderate `max_utterance_words` value so adjacent short sentences can stay
 in one take instead of creating noisy join boundaries. The Qwen3 adapter also
