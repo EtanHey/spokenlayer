@@ -240,6 +240,10 @@ async function readStatusSummary(jobId: string, dataDir: string): Promise<Status
 }
 
 export async function getJobResult(jobId: string, dataDir = getDataDir()) {
+  return updateJob(pathsForJob(jobId, dataDir).jobPath, () => readJobResult(jobId, dataDir));
+}
+
+async function readJobResult(jobId: string, dataDir: string) {
   const job = await getJob(jobId, dataDir);
   if (!job) {
     throw new Error(`Job not found: ${jobId}`);

@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -8,7 +9,7 @@ import { trimAudioSilence } from "../src/audio.js";
 import { renderSegment } from "../src/pipelines/job-render/index.js";
 import { normalizeWordTimingsForScript } from "../src/word-timing-repair.js";
 import { parseNarrationJob } from "../src/schema.js";
-import { createJobFromPayload, getStatusSummary, renderJob } from "../src/service.js";
+import { createJobFromPayload, getJobResult, getStatusSummary, renderJob } from "../src/service.js";
 import { createBakeoffJobsFromFile } from "../src/bakeoff.js";
 import { listJobIds } from "../src/service.js";
 import { renderSegment as renderExternal } from "../src/renderers/external-command.js";
@@ -116,6 +117,35 @@ test("replacement job stays queued when an earlier render finishes", async () =>
   expect(state.done || state.failed).toBe(false);
   expect(state.manifest?.segments[0].script).toBe("Second");
   expect(outcome).toBeInstanceOf(Error);
+});
+
+test("result reads wait for the manifest of the replacement job", async () => {
+  const dir = await scratch();
+  const { job_path } = await createSample(dir);
+  const swapped = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const move = fs.rename;
+  const gate = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+    await move(from, to);
+    if (to === job_path) {
+      swapped.resolve();
+      await release.promise;
+    }
+  });
+  const replacement = createSample(dir, "Second");
+  try {
+    await Promise.race([swapped.promise, replacement.then(() => { throw new Error("missed job rename"); })]);
+    const read = getJobResult("sample", dir);
+    await Promise.race([read, Bun.sleep(100)]);
+    release.resolve();
+    const { job, manifest } = await read;
+    expect(job.segments[0].script).toBe("Second");
+    expect(manifest.segments[0].script).toBe(job.segments[0].script);
+  } finally {
+    release.resolve();
+    gate.mockRestore();
+    await replacement;
+  }
 });
 
 test("render refusals distinguish a replacement from an ordinary duplicate", async () => {
