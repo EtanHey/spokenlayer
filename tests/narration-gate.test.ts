@@ -187,6 +187,25 @@ for (const [question, answer] of [
   });
 }
 
+for (const [question, answer, cues, expected] of [
+  ["3", "–5", ["3", "–5"], "PASS"],
+  ["3–", "5", ["3–", "5"], "PASS"],
+  ["3", "–5", ["3-5"], "PASS"],
+  ["3 –", "5 seats", ["3 – 5 seats"], "PASS"],
+  ["3", "-5", ["3", "–5"], "PASS"],
+  ["3", "–5", ["3", "Score", "–5"], "PASS"],
+  ["3–", "5", ["3–", "5", "Later 3–"], "PASS"],
+  ["3", "–5", ["3", "–6"], "FAIL"],
+  ["3–", "5", ["3–", "50"], "FAIL"],
+  ["3", "–5", ["3", "–5.6"], "FAIL"],
+] as const) {
+  test(`range at a segment edge: ${question} / ${answer} as ${cues.join(" | ")} should ${expected}`, () => {
+    const script = `## Segment c1q\n${question}\n## Segment c1a\n${answer}`;
+    const html = JSON.stringify({ cues: cues.map(text => ({ text })) });
+    expect(checkDisplay(html, script).status).toBe(expected);
+  });
+}
+
 for (const length of [2, 26]) {
   test(`display tolerates dash typography but preserves words and numbers at length ${length}`, () => {
     const prefix = "word ".repeat(length - 2);
