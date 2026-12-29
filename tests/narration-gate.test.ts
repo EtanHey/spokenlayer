@@ -113,6 +113,8 @@ test("denylist matching is word-boundaried (substring 'clods' alone is not flagg
     "The",
     "cloud",
     "reclouded",
+    "clods",
+    "earthclod",
   ]);
   const result = checkDisplay(html, undefined);
   expect(result.status).toBe("PASS");
