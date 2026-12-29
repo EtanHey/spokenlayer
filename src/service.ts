@@ -18,7 +18,7 @@ import {
   writeManifest,
   writeStatus,
 } from "./job-store.js";
-import { renderSegment as renderExternalSegment } from "./renderers/external-command.js";
+import { ExternalTakes, renderSegment as renderExternalSegment } from "./renderers/external-command.js";
 import { renderSegment as renderFakeSegment } from "./renderers/fake.js";
 import { renderSegment as renderQwenSegment } from "./pipelines/job-render/index.js";
 import {
@@ -271,14 +271,19 @@ export async function renderJob(
   const key = pathsForJob(jobId, dataDir).jobPath;
   if (rendering.has(key)) throw new Error(`Job already rendering: ${jobId}`);
   rendering.add(key);
+  const takes = new ExternalTakes();
+  let published = false;
   try {
-    return await renderCurrentJob(jobId, dataDir, config);
+    const result = await renderCurrentJob(jobId, dataDir, takes, config);
+    published = true;
+    return result;
   } finally {
+    await takes.finish(published);
     rendering.delete(key);
   }
 }
 
-async function renderCurrentJob(jobId: string, dataDir: string, config?: RendererRuntimeConfig): Promise<RenderJobResult> {
+async function renderCurrentJob(jobId: string, dataDir: string, takes: ExternalTakes, config?: RendererRuntimeConfig): Promise<RenderJobResult> {
   const paths = pathsForJob(jobId, dataDir);
   // initializeJob atomically replaces job.json even for identical payloads.
   const generation = await updateJob(paths.jobPath, async () => {
@@ -362,6 +367,7 @@ async function renderCurrentJob(jobId: string, dataDir: string, config?: Rendere
           segment.id,
           segment,
           {
+            takes,
             artifactsDir: manifest.artifacts_dir,
             dataDir,
             jobId: job.job_id,

@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { spawnChecked } from "./support/spawn.js";
 import { trimAudioSilence } from "../src/audio.js";
 
@@ -134,6 +134,41 @@ test("rerender clears terminal markers and previous results", async () => {
   }
 });
 
+
+test("only a successful rerender retires finished external takes and their sidecars", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  const first = (await externalRender(dir)).manifest.segments[0];
+  const root = dirname(first.audio_path);
+  const previous = (await externalRender(dir)).manifest.segments[0];
+  const take = dirname(previous.audio_path);
+  expect(basename(take)).toMatch(/^take-[a-zA-Z0-9]{6}$/);
+  await writeFile(join(take, "sidecar"), "previous");
+  await expect(externalRender(dir, undefined, "process.exit(1)")).rejects.toThrow("exited 1");
+  expect(await readFile(previous.audio_path, "utf8")).toBe("audio");
+  const failed = (await readdir(root)).find(name => name.startsWith("take-") && name !== basename(take));
+  expect(failed).toBeDefined();
+
+  await mkdir(join(root, "take-ABC123"));
+  await writeFile(join(root, "take-ABC123", "keep"), "unrelated");
+  await symlink(take, join(root, "take-DEF456"));
+  const held = await holdRender(dir);
+  try {
+    expect(await readFile(join(take, "sidecar"), "utf8")).toBe("previous");
+  } finally {
+    held.release();
+    await held.result;
+  }
+  const current = (await getStatusSummary("sample", dir)).manifest!.segments[0];
+  expect(await readFile(current.audio_path, "utf8")).toBe("audio");
+  expect(await Bun.file(current.words_path).exists()).toBe(true);
+  expect(await readFile(first.audio_path, "utf8")).toBe("audio");
+  expect(await readFile(join(root, "take-ABC123", "keep"), "utf8")).toBe("unrelated");
+  const entries = await readdir(root);
+  expect(entries).toContain("take-DEF456");
+  expect(entries).not.toContain(basename(take));
+  expect(entries).not.toContain(failed!);
+});
 
 test("bakeoff rejects normalized collisions before creating jobs", async () => {
   const dir = await scratch();
