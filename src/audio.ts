@@ -346,7 +346,8 @@ export async function trimAudioSilence(
   const silences = await detectSilences(outputPath, thresholdNumber, 0.08);
   const cutoff = findTailCutoffSeconds(silences, duration, {
     minSilenceSeconds: tailSilenceSeconds,
-    tailWindowSeconds: options.tailWindowSeconds ?? 1,
+    // Only opt into removing sound after a pause when explicitly requested.
+    tailWindowSeconds: options.tailWindowSeconds ?? 0,
     paddingSeconds: stopSilence,
   });
   if (cutoff === undefined) {
