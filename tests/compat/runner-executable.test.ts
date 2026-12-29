@@ -7,6 +7,33 @@ import { LOCAL_TTS_RENDER_VERSION } from "../../src/pipelines/local-tts/take-cac
 import corpus from "./fixtures/corpus.json";
 import { fixture, spawnChecked, golden, wrappers, runner, argvLog, stderrClass, digest, stableArgv, assertRootProfile, repo, tool, defaultsProfile, measureWav, type Mode, runnerArgs as argsFor, compatProfile as profile } from "./harness.js";
 const exists = (file: string) => access(file).then(() => true, () => false);
+test("named profile uses explicit endpoint and auth file independently", async () => {
+  const f = await fixture();
+  const alternate = await fixture();
+  try {
+    await defaultsProfile(f, {});
+    const base = ["--text", "Hello", "--output", path.join(f.root, "out.wav"),
+      "--reference", "compat-defaults", "--no-cache"];
+    const auth = path.join(alternate.root, "auth");
+    await writeFile(auth, "alternate-fixture");
+    for (const overrideFile of [false, true]) for (const overrideUrl of [false, true]) {
+      const selected = overrideUrl ? alternate : f;
+      const before = selected.requests.length;
+      const result = await runner(f, [...base, ...(overrideUrl ? ["--daemon-url", alternate.url] : []),
+        ...(overrideFile ? ["--auth-token-file", auth] : [])]);
+      expect(result.code).toBe(0);
+      expect(selected.requests.length).toBe(before + 1);
+      const request = selected.requests.at(-1) as { headers: { authorization: string } };
+      expect(request.headers.authorization === (overrideFile ? "Bearer alternate-fixture" : "Bearer synthetic-token")).toBe(true);
+    }
+    expect(f.requests.length).toBe(2);
+    expect(alternate.requests.length).toBe(2);
+    const missing = await runner(f, [...base, "--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token"]);
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain("missing-flag-token");
+  } finally { await alternate.close(); await f.close(); }
+});
+
 test("runner executable goldens: direct reference, named profile, cache, real tool argv", async () => {
   const f = await fixture();
   try {
@@ -14,7 +41,7 @@ test("runner executable goldens: direct reference, named profile, cache, real to
     const results = [];
     for (const text of corpus) for (const named of [false, true]) {
       const args = argsFor(f, text, named ? "compat-voice" : undefined);
-      if (named) args.push("--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token");
+      if (named) args.unshift("--daemon-url", "http://127.0.0.1:1", "--auth-token-file", "missing-flag-token");
       const start = f.requests.length;
       const result = await runner(f, args);
       expect(result.code, result.stderr).toBe(0);
