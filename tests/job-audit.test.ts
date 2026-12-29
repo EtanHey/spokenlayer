@@ -140,3 +140,22 @@ test("no output cannot reuse an earlier recording", async () => {
   await createSample(dir, "Second");
   await expect(externalRender(dir, undefined, "process.exit(0)")).rejects.toThrow("did not create expected audio");
 });
+
+import { renderSegment as renderExternal } from "../src/renderers/external-command.js";
+
+test("timeout bounds a renderer that ignores SIGTERM", async () => {
+  const dir = await scratch();
+  const started = join(dir, "started");
+  const before = performance.now();
+  await expect(renderExternal("one", { id: "one", title: "One", script: "Hello" },
+    { dataDir: dir, artifactsDir: dir }, {
+      command: process.execPath, timeout_ms: 400,
+      args: ["-e", `
+        process.on("SIGTERM", () => {});
+        require("node:fs").writeFileSync(process.argv[1], "ready");
+        setTimeout(() => process.exit(0), 2200);
+      `, started],
+    })).rejects.toThrow("timed out");
+  expect(await readFile(started, "utf8")).toBe("ready");
+  expect(performance.now() - before).toBeLessThan(1600);
+});

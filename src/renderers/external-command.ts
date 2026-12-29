@@ -73,9 +73,19 @@ async function runCommand(
     let stderr = "";
     let settled = false;
     let timedOut = false;
+    let escalation: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGTERM");
+      escalation = setTimeout(() => {
+        if (settled) return;
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        // A descendant may still have an inherited pipe open after the command exits.
+        child.stdout.destroy();
+        child.stderr.destroy();
+        settled = true;
+        resolve({ code: 1, stdout, stderr, timedOut: true });
+      }, 500);
     }, options.timeoutMs);
 
     child.stdout.on("data", (chunk) => {
@@ -90,6 +100,7 @@ async function runCommand(
       }
       settled = true;
       clearTimeout(timer);
+      clearTimeout(escalation);
       reject(error);
     });
     child.on("close", (code) => {
@@ -98,6 +109,7 @@ async function runCommand(
       }
       settled = true;
       clearTimeout(timer);
+      clearTimeout(escalation);
       resolve({
         code: code ?? 1,
         stdout,
