@@ -536,12 +536,13 @@ export async function renderLocalTts(args: LocalTtsRenderOptions): Promise<Local
           const stampKey = result.kind === "cache-hit" ? path.basename(result.cachePath, ".wav") : key;
           await writeTakeChecksVersion(args.cacheDir, stampKey, output);
         }
-        if (args.keepPiecesDir && existsSync(pieces)) {
-          await mkdir(path.dirname(args.keepPiecesDir), { recursive: true });
-          await rename(pieces, args.keepPiecesDir);
-        }
+        const piecesDir = args.keepPiecesDir && existsSync(pieces) ? args.keepPiecesDir : undefined;
+        if (piecesDir) await mkdir(path.dirname(piecesDir), { recursive: true });
+        // Keep the pieces in the disposable stage until both output writes succeed.
+        // Publishing them earlier would leave a nonempty directory that blocks a retry.
         await rename(output, args.output);
         await writeFile(`${args.output}.spoken.txt`, await readFile(`${output}.spoken.txt`));
+        if (piecesDir) await rename(pieces, piecesDir);
         const keptPieces = args.keepPiecesDir === undefined ? undefined : source === "cache"
           ? { dir: args.keepPiecesDir, count: 0, skipped: PIECES_ON_HIT }
           : { dir: args.keepPiecesDir, count: JSON.parse(await readFile(path.join(args.keepPiecesDir, "pieces.json"), "utf8")).pieces.length };

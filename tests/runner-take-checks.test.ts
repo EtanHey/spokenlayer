@@ -423,6 +423,29 @@ for (const wrongHintedWord of [false, true]) {
   });
 }
 
+for (const blocked of ["", ".spoken.txt"]) {
+  test(`failed checked publication leaves the same pieces path available for retry (${blocked || "WAV"})`, async () => {
+    const f = await fixture(0);
+    try {
+      const output = path.join(f.dir, "blocked.wav");
+      const keepPiecesDir = path.join(f.dir, "nested", "pieces");
+      const args = { ...f.args, cache: false, keepPiecesDir };
+      const sentinel = path.join(output + blocked, "keep.txt");
+      await mkdir(output + blocked);
+      await writeFile(sentinel, "keep");
+      await expect(renderLocalTts({ ...args, output })).rejects.toMatchObject({ code: "EISDIR" });
+      expect(await readFile(sentinel, "utf8")).toBe("keep");
+      expect(await Bun.file(path.join(keepPiecesDir, "pieces.json")).exists()).toBe(false);
+      expect(await Bun.file(path.join(keepPiecesDir, "piece-000.wav")).exists()).toBe(false);
+
+      expect((await renderLocalTts(args)).kind).toBe("rendered");
+      expect((await receipt(args.output)).keptPieces).toEqual({ dir: keepPiecesDir, count: 1 });
+      expect(await readFile(path.join(keepPiecesDir, "piece-000.wav"))).toEqual(await readFile(args.output));
+      expect(await readFile(sentinel, "utf8")).toBe("keep");
+    } finally { await f.close(); }
+  });
+}
+
 test("checked render publishes pieces under missing parents with the matching receipt", async () => {
   const f = await fixture(0);
   try {
