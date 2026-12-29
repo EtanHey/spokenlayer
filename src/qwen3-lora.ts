@@ -459,7 +459,7 @@ function parseTrailingJsonObject(content: string): unknown {
   for (
     let start = trimmed.lastIndexOf("{");
     start >= 0;
-    start = trimmed.lastIndexOf("{", start - 1)
+    start = start === 0 ? -1 : trimmed.lastIndexOf("{", start - 1)
   ) {
     try {
       return JSON.parse(trimmed.slice(start));

@@ -491,3 +491,29 @@ test("reusing a run without evaluation rows omits old validation codes", async (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("preflight terminates when a successful probe logs after its JSON", async () => {
+  const dir = createTempDir();
+  try {
+    const input = prepareFixture(dir);
+    writeFileSync(input.python_bin, '#!/bin/sh\necho \'{"missing":[]}\'\necho shutdown\n', { mode: 0o755 });
+    await prepareQwen3LoraDataset(input);
+    // Isolate the synchronous parser so a loop cannot block the test timeout.
+    const child = Bun.spawn([
+      process.execPath, path.resolve(import.meta.dir, "../src/cli.ts"),
+      "qwen3-lora-preflight", input.output_dir, "--json",
+    ], { stdout: "pipe" });
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 2000);
+    try {
+      const output = await new Response(child.stdout).text();
+      expect(await child.exited).toBe(0);
+      expect(JSON.parse(output).checks).toContainEqual(expect.objectContaining({
+        id: "runtime.python", status: "fail", detail: expect.stringContaining("non-JSON"),
+      }));
+    } finally {
+      clearTimeout(deadline);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
