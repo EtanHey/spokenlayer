@@ -418,12 +418,12 @@ function insideWord(display: string, offset: number): boolean {
   adjacent.lastIndex = offset;
   if (adjacent.test(display)) return true;
 
-  // Neither side of an internal apostrophe or decimal point is a break.
+  // Neither side of an internal apostrophe or numeric separator is a break.
   // Quotes and sentence stops still delimit a complete word or number.
   const apostrophe = /(?<=\p{L})(?='\p{L})|(?<=\p{L}')(?=\p{L})/uy;
-  const decimal = /(?<=\p{Nd})(?=\.\p{Nd})|(?<=\p{Nd}\.)(?=\p{Nd})/uy;
-  apostrophe.lastIndex = decimal.lastIndex = offset;
-  return apostrophe.test(display) || decimal.test(display);
+  const numericSeparator = /(?<=\p{Nd})(?=[.,:]\p{Nd})|(?<=\p{Nd}[.,:])(?=\p{Nd})/uy;
+  apostrophe.lastIndex = numericSeparator.lastIndex = offset;
+  return apostrophe.test(display) || numericSeparator.test(display);
 }
 
 function escapeRegExp(value: string): string {
