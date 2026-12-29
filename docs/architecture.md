@@ -296,8 +296,26 @@ Every new file gets a ledger row (layer, area, owner).
         ├── manifest.json
         ├── DONE | FAILED
         └── artifacts/
-            └── segments/<segment-id>/
+            ├── segments/<segment-id>/
+            │   ├── <segment-id>.mp3, words.json       (fake or Qwen3)
+            │   └── external/
+            │       ├── <segment-id>.<ext>, words.json (first external attempt)
+            │       └── take-*/
+            │           └── <segment-id>.<ext>, words.json
+            └── variant-*/segments/<segment-id>/       (same layout)
 ```
+
+Read each segment's `audio_path` and `words_path` from `manifest.json` to find
+the published take. A spoken-text sidecar, when present, is `<audio_path>.spoken.txt`.
+The narration gate checks that the files resolve inside the job folder. Only
+jobs without a manifest use the older scan of `segments/<id>/` or
+`artifacts/segments/<id>/`.
+
+The command that creates `external/` owns the first output there. Each later
+attempt gets a fresh `take-*/` even if the first command timed out before
+writing anything. This keeps late writes away from retries and from the
+other renderers' files. If two segment IDs name the same directory on disk,
+the later segment gets its own `variant-*/` on each render and keeps its ID.
 
 ## Design choices
 
