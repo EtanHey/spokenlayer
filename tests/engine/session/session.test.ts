@@ -742,3 +742,17 @@ test("BIND-03: waiting bound clock fault fails only the waiter", async () => {
   expect(h.events().filter(e => e.type === "error")).toMatchObject([{ code: "HOST_CALLBACK_FAILED", phase: "synthesize", session_id: "session-1-2" }]);
   expect(h.events().filter(e => e.type === "outcome")).toMatchObject([{ session_id: "session-1-1", playback: { reason: "stop_preparing" } }, { session_id: "session-1-2", generation: { status: "failed" }, playback: { reason: "synth_failed" } }]);
 });
+test("PACE-02: a spared read starts when all_speech stops its parked predecessor via another read", async () => {
+  const h = pacing(1);
+  h.session.send(request); await h.tick();
+  expect(h.indices()).toEqual([0, 1]);
+  h.session.send(queued);
+  h.session.send({ ...request, request_id: "req-three", idempotency_key: "key-three" });
+  await h.tick();
+  expect(h.indices("session-1-2")).toEqual([]);
+  h.session.send({ protocol: "nl.engine/1", type: "control", command_id: "stop-all", session_id: "session-1-3",
+    op: "stop", args: { scope: "all_speech", reason: "stop", except_sessions: ["session-1-2"] } });
+  await h.tick();
+  expect(h.indices("session-1-2")).toEqual([0]);
+  h.replay();
+});
