@@ -29,7 +29,7 @@ test("dashboard demo embeds manifest audio and teleprompter word timings", async
       },
       dataDir,
     );
-    await renderJob("dashboard-job-1", dataDir);
+    const { manifest } = await renderJob("dashboard-job-1", dataDir);
 
     const outputPath = await createDashboardDemo("dashboard-job-1", dataDir);
     const html = await Bun.file(outputPath).text();
@@ -39,6 +39,13 @@ test("dashboard demo embeds manifest audio and teleprompter word timings", async
     expect(html).toContain("Agent dashboards can replay narration.");
     expect(html).toContain("audio_path");
     expect(html).toContain("words");
+    const data = html.match(/<script id="dashboard-data" type="application\/json">([\s\S]*?)<\/script>/);
+    expect(data).not.toBeNull();
+    const payload = JSON.parse(data![1]!);
+    const rendered = await Bun.file(manifest.segments[0]!.words_path!).json();
+    expect(rendered.words).toHaveLength(5);
+    expect(payload.segments[0].id).toBe("seg-1");
+    expect(payload.segments[0].words).toEqual(rendered);
     expect(html).toContain("estimateWords");
     expect(html).toContain("seekToWord");
     expect(html).toContain('id="scrubber"');

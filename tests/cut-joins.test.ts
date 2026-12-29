@@ -51,4 +51,12 @@ test("each piece gets only its own words, shifted to its own start, for the timi
   const late = cutPieceEndings(pieces, SR, [{ word: "Hello.", start: 0.1, end: end + 0.3 }, second])[0]!.result;
   expect(late).toMatchObject({ failed: true, reason: "last-word-runs-to-end" });
   expect(late.lastWordEndSeconds).toBeCloseTo(end + 0.3, 6);
+
+  const three = joined("decay", "short-tail", "decay");
+  const start = three[1]!.startSeconds;
+  const middle = cutPieceEndings(three, SR, [
+    { word: "middle", start: start + 0.1, end: start + 0.5 },
+  ])[1]!.result;
+  expect(middle.lastWordEndSeconds).toBeCloseTo(0.5, 6);
+  expect(middle.failed).toBe(false);
 });

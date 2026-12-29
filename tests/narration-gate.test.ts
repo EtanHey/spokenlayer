@@ -77,6 +77,13 @@ test("RED: a denylisted whisper-garble token in a display field fails the gate",
   expect(result.lines.some((l) => l.includes("clod"))).toBe(true);
 });
 
+test("display scanning catches a garble confined to the cue", () => {
+  const html = tinyHtml("The clod model shipped tonight.", ["The", "Claude", "model"]);
+  const result = checkDisplay(html, undefined);
+  expect(result.status).toBe("FAIL");
+  expect(result.lines.some(line => line.includes("clod"))).toBe(true);
+});
+
 test("GREEN: clean display text with no garble passes the gate", () => {
   const html = tinyHtml("The Claude model shipped tonight.", [
     "The",
@@ -106,6 +113,8 @@ test("denylist matching is word-boundaried (substring 'clods' alone is not flagg
     "The",
     "cloud",
     "reclouded",
+    "clods",
+    "earthclod",
   ]);
   const result = checkDisplay(html, undefined);
   expect(result.status).toBe("PASS");
@@ -394,6 +403,9 @@ test("internalBreaths drops leading/trailing edge silences and short ones", () =
   const kept = internalBreaths(raw, dur);
   expect(kept.length).toBe(2);
   expect(kept.every((s) => s.duration >= 0.3)).toBe(true);
+  // This trailing silence clears the duration minimum, so only the edge guard excludes it.
+  const longTail = [...raw.slice(0, -1), sil(9.5, 10)];
+  expect(internalBreaths(longTail, dur)).toEqual([sil(2, 2.5), sil(7, 7.5)]);
 });
 
 function breath(overrides: Partial<BreathMeasurements>): BreathMeasurements {

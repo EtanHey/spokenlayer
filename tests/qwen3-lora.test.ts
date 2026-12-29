@@ -178,67 +178,80 @@ test("Qwen3 LoRA preflight validates prepared files and reports runtime blockers
   }
 });
 
-test("Qwen3 LoRA preparation auto-detects Apple Silicon and avoids silent CUDA defaults", async () => {
-  const dataDir = createTempDir();
-  const clipsDir = path.join(dataDir, "clips");
-  const outputDir = path.join(dataDir, "qwen3-lora");
-  const trainMetadataPath = path.join(dataDir, "metadata_train.csv");
-  const refAudioPath = path.join(dataDir, "ref.wav");
-  const originalDevice = process.env.DEVICE;
-  const originalQwenDevice = process.env.QWEN3_LORA_DEVICE;
+for (const [platform, arch, device] of [
+  ["darwin", "arm64", "mps"],
+  ["darwin", "x64", "cpu"],
+  ["linux", "arm64", "cpu"],
+] as const) {
+  test(`Qwen3 LoRA preparation defaults to ${device} on ${platform}/${arch}`, async () => {
+    const originalPlatform = process.platform;
+    const originalArch = process.arch;
+    const dataDir = createTempDir();
+    const clipsDir = path.join(dataDir, "clips");
+    const outputDir = path.join(dataDir, "qwen3-lora");
+    const trainMetadataPath = path.join(dataDir, "metadata_train.csv");
+    const refAudioPath = path.join(dataDir, "ref.wav");
+    const originalDevice = process.env.DEVICE;
+    const originalQwenDevice = process.env.QWEN3_LORA_DEVICE;
 
-  try {
-    delete process.env.DEVICE;
-    delete process.env.QWEN3_LORA_DEVICE;
-    mkdirSync(clipsDir, { recursive: true });
-    writeFileSync(path.join(clipsDir, "clip-1.wav"), "fake wav");
-    writeFileSync(refAudioPath, "fake ref wav");
-    writeFileSync(
-      trainMetadataPath,
-      "audio_file|text|speaker_name\nclip-1.wav|First transcript.|THEO\n",
-    );
-
-    const result = await prepareQwen3LoraDataset({
-      train_metadata_csv: trainMetadataPath,
-      clips_dir: clipsDir,
-      ref_audio: refAudioPath,
-      output_dir: outputDir,
-    });
-
-    const envFile = await Bun.file(
-      path.join(outputDir, "qwen3-lora.env"),
-    ).text();
-    expect(envFile).toContain("DEVICE=mps");
-    expect(envFile).toContain("BATCH_SIZE=1");
-    expect(envFile).toContain("GRAD_ACCUM_STEPS=16");
-    expect(envFile).toContain("MIXED_PRECISION=no");
-    expect(envFile).toContain("ATTN_IMPL=eager");
-    expect(envFile).toContain("TORCH_DTYPE=float32");
-    expect(envFile).toContain("LORA_RANK=8");
-    expect(envFile).toContain("LORA_ALPHA=16");
-
-    const trainScript = await Bun.file(result.train_script_path).text();
-    expect(trainScript).toContain('--torch_dtype "$TORCH_DTYPE"');
-    expect(trainScript).toContain('--device "$DEVICE"');
-    expect(trainScript).toContain('ATTN_IMPL="${ATTN_IMPL:-eager}"');
-    expect(trainScript).not.toContain("flash_attention_2");
-    expect(result.commands.train_lora).toContain("DEVICE='mps'");
-    expect(result.commands.train_lora).toContain("ATTN_IMPL='eager'");
-    expect(result.commands.train_lora).toContain("TORCH_DTYPE='float32'");
-  } finally {
-    if (originalDevice === undefined) {
+    try {
+      Object.defineProperty(process, "platform", { value: platform });
+      Object.defineProperty(process, "arch", { value: arch });
       delete process.env.DEVICE;
-    } else {
-      process.env.DEVICE = originalDevice;
-    }
-    if (originalQwenDevice === undefined) {
       delete process.env.QWEN3_LORA_DEVICE;
-    } else {
-      process.env.QWEN3_LORA_DEVICE = originalQwenDevice;
+      mkdirSync(clipsDir, { recursive: true });
+      writeFileSync(path.join(clipsDir, "clip-1.wav"), "fake wav");
+      writeFileSync(refAudioPath, "fake ref wav");
+      writeFileSync(
+        trainMetadataPath,
+        "audio_file|text|speaker_name\nclip-1.wav|First transcript.|THEO\n",
+      );
+
+      const result = await prepareQwen3LoraDataset({
+        train_metadata_csv: trainMetadataPath,
+        clips_dir: clipsDir,
+        ref_audio: refAudioPath,
+        output_dir: outputDir,
+      });
+
+      const envFile = await Bun.file(
+        path.join(outputDir, "qwen3-lora.env"),
+      ).text();
+      const mps = device === "mps";
+      expect(envFile.split("\n").find(line => line.startsWith("DEVICE="))).toBe(`DEVICE=${device}`);
+      expect(envFile).toContain(mps ? "BATCH_SIZE=1" : "BATCH_SIZE=4");
+      expect(envFile).toContain(mps ? "GRAD_ACCUM_STEPS=16" : "GRAD_ACCUM_STEPS=4");
+      expect(envFile).toContain(mps ? "MIXED_PRECISION=no" : "MIXED_PRECISION=bf16");
+      expect(envFile).toContain("ATTN_IMPL=eager");
+      expect(envFile).toContain("TORCH_DTYPE=float32");
+      expect(envFile).toContain(mps ? "LORA_RANK=8" : "LORA_RANK=16");
+      expect(envFile).toContain(mps ? "LORA_ALPHA=16" : "LORA_ALPHA=32");
+
+      const trainScript = await Bun.file(result.train_script_path).text();
+      expect(trainScript).toContain('--torch_dtype "$TORCH_DTYPE"');
+      expect(trainScript).toContain('--device "$DEVICE"');
+      expect(trainScript).toContain('ATTN_IMPL="${ATTN_IMPL:-eager}"');
+      expect(trainScript).not.toContain("flash_attention_2");
+      expect(result.commands.train_lora).toContain(`DEVICE='${device}'`);
+      expect(result.commands.train_lora).toContain("ATTN_IMPL='eager'");
+      expect(result.commands.train_lora).toContain("TORCH_DTYPE='float32'");
+    } finally {
+      Object.defineProperty(process, "platform", { value: originalPlatform });
+      Object.defineProperty(process, "arch", { value: originalArch });
+      if (originalDevice === undefined) {
+        delete process.env.DEVICE;
+      } else {
+        process.env.DEVICE = originalDevice;
+      }
+      if (originalQwenDevice === undefined) {
+        delete process.env.QWEN3_LORA_DEVICE;
+      } else {
+        process.env.QWEN3_LORA_DEVICE = originalQwenDevice;
+      }
+      rmSync(dataDir, { recursive: true, force: true });
     }
-    rmSync(dataDir, { recursive: true, force: true });
-  }
-});
+  });
+}
 
 test("Qwen3 LoRA preparation preserves explicit CUDA env path", async () => {
   const dataDir = createTempDir();

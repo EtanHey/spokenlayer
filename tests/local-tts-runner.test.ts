@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { normalizeForSpeech } from "../src/text-normalize.js";
@@ -63,6 +63,8 @@ test("synth provenance is committed only after the selected WAV is validated", (
   );
 
   expect(writeIndexes).toHaveLength(2);
+  expect(cacheHitValidation).toBeGreaterThanOrEqual(0);
+  expect(synthesizedValidation).toBeGreaterThanOrEqual(0);
   expect(writeIndexes[0]).toBeGreaterThan(cacheHitValidation);
   expect(writeIndexes[0]).toBeLessThan(cacheHitReceipt);
   expect(writeIndexes[1]).toBeGreaterThan(synthesizedValidation);
@@ -77,7 +79,11 @@ test("take cache receipts replace stale state atomically and can be cleared", as
   writeFileSync(receiptPath, '{"version":0,"cacheKey":"stale"}\n');
 
   try {
+    // A reader holding the old inode must never see an in-place rewrite.
+    const previous = path.join(dataDir, "previous.json");
+    linkSync(receiptPath, previous);
     await writeTakeCacheReceipt(output, cacheKey, { cacheEnabled: false });
+    expect(readFileSync(previous, "utf8")).toBe('{"version":0,"cacheKey":"stale"}\n');
     expect(await Bun.file(receiptPath).json()).toEqual({
       version: 1,
       cacheKey,
@@ -138,7 +144,7 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "narrationlayer-cache-receipt-"));
   const output = path.join(dataDir, "take.wav");
   const reference = path.join(dataDir, "reference.wav");
-  const token = path.join(dataDir, "daemon.secret");
+  const token = path.join(dataDir, "fixture-auth");
   const cacheDir = path.join(dataDir, "cache");
   mkdirSync(cacheDir);
   writeFileSync(reference, "reference");
@@ -153,7 +159,7 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
   writeFileSync(cachedTake, "frozen-wave");
 
   try {
-    const result = spawnChecked([
+    const run = () => spawnChecked([
         "bun",
         "bin/local-tts-runner.ts",
         "--text",
@@ -172,6 +178,7 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
       cwd: path.resolve(import.meta.dir, ".."),
       timeout: 20_000,
     });
+    const result = run();
     expect(result.exitCode).toBe(0);
     expect(result.stderr.toString()).toContain(`cache HIT key=${cacheKey}`);
     expect(await Bun.file(output).text()).toBe("frozen-wave");
@@ -180,6 +187,14 @@ test("a cache hit binds the selected frozen take to its cache key", async () => 
       cacheKey,
       cacheEnabled: true,
     });
+
+    writeFileSync(cachedTake, "");
+    writeFileSync(`${output}.spoken.txt`, "previous speech");
+    const empty = run();
+    expect(empty.exitCode).not.toBe(0);
+    expect(empty.stderr.toString()).toContain("cache HIT but frozen WAV is empty");
+    expect(await Bun.file(`${output}.spoken.txt`).text()).toBe("previous speech");
+    expect(existsSync(`${output}.cache.json`)).toBe(false);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
@@ -401,7 +416,7 @@ test("computeContentHashKey: omitting a param equals passing it undefined (absen
 
 test("local runner warns loudly for direct superseded profiles", () => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "narrationlayer-local-runner-drift-"));
-  const profilesPath = path.join(dataDir, "profiles.local.yaml");
+  const profilesPath = path.join(dataDir, "fixture.yaml");
   writeFileSync(
     profilesPath,
     `profiles:
@@ -435,7 +450,7 @@ test("local runner warns loudly for direct superseded profiles", () => {
       cwd: path.resolve(import.meta.dir, ".."),
       env: {
         ...process.env,
-        NARRATIONLAYER_PROFILES_FILE: profilesPath,
+        SPOKENLAYER_PROFILES_FILE: profilesPath,
       },
       timeout: 20_000,
     });
