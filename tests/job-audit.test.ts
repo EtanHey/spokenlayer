@@ -118,6 +118,22 @@ test("replacement job stays queued when an earlier render finishes", async () =>
   expect(outcome).toBeInstanceOf(Error);
 });
 
+test("render refusals distinguish a replacement from an ordinary duplicate", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  const held = await holdRender(dir);
+  try {
+    await expect(externalRender(dir)).rejects.toThrow(/^Job already rendering: sample$/);
+    await createSample(dir);
+    expect((await getStatusSummary("sample", dir)).status.status).toBe("queued");
+    await expect(externalRender(dir)).rejects.toThrow(/^Replaced render is still stopping for job sample\. Try again\.$/);
+  } finally {
+    held.release();
+    await expect(held.result).rejects.toThrow("Job replaced during rendering: sample");
+  }
+  expect((await externalRender(dir)).status.status).toBe("done");
+});
+
 test("rerender clears terminal markers and previous results", async () => {
   const dir = await scratch();
   await createSample(dir);
