@@ -87,8 +87,7 @@ export function createEngineSession<Audio>(options: {
         if (effect.op === "cancel") {
           const cancelled = effect.identity.session_id, abort = aborts.get(cancelled);
           // A scoped stop can cancel parked predecessors other than its addressee.
-          ended.add(cancelled);
-          if (cancelled !== id) pump(cancelled);
+          if (cancelled !== id) { ended.add(cancelled); pump(cancelled); }
           if (abort) queueMicrotask(() => { if (aborts.get(cancelled) === abort) abort.abort(); });
         }
         else pump(effect.identity.session_id);
