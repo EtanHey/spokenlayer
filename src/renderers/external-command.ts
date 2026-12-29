@@ -137,8 +137,8 @@ export class ExternalTakes {
     for (const entry of await readdir(root, { withFileTypes: true })) {
       if (!entry.isDirectory() || !/^take-[a-zA-Z0-9]{6}$/.test(entry.name)) continue;
       const dir = path.join(root, entry.name);
-      const marker = await lstat(path.join(dir, FINISHED), { bigint: true }).catch(() => null);
-      if (marker?.isFile()) this.retired.push({ dir, inode: marker.ino });
+      const marker = await lstat(path.join(dir, FINISHED)).catch(() => null);
+      if (marker?.isFile()) this.retired.push({ dir, inode: (await lstat(dir, { bigint: true })).ino });
     }
   }
 
@@ -146,16 +146,18 @@ export class ExternalTakes {
     // No later publication by this job can refer to these takes. Cleanup is best
     // effort and must never turn a successful render into a failure.
     for (const dir of this.created) {
-      if (await realpath(dir).catch(() => null) === dir) {
-        await writeFile(path.join(dir, FINISHED), "", { flag: "wx" }).catch(() => {});
-      }
+      if (await realpath(dir).catch(() => null) !== dir) continue;
+      const take = await lstat(dir, { bigint: true }).catch(() => null);
+      if (take) await writeFile(path.join(dir, FINISHED), String(take.ino), { flag: "wx" }).catch(() => {});
     }
     if (!published) return;
     for (const { dir, inode } of this.retired) {
       try {
         if (await realpath(dir) !== dir) continue;
         const marker = path.join(dir, FINISHED);
-        if ((await lstat(marker, { bigint: true })).ino !== inode) continue;
+        if ((await lstat(dir, { bigint: true })).ino !== inode) continue;
+        // A copied take also carries the marker, but has its own directory inode.
+        if (!(await lstat(marker)).isFile() || await readFile(marker, "utf8") !== String(inode)) continue;
         // Only one concurrent collector can claim this directory.
         await unlink(marker);
         await rm(dir, { recursive: true });

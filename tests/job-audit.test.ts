@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnChecked } from "./support/spawn.js";
@@ -165,6 +165,7 @@ test("only a successful rerender retires finished external takes and their sidec
   const failed = (await readdir(root)).find(name => name.startsWith("take-") && name !== basename(take));
   expect(failed).toBeDefined();
 
+  await cp(take, join(root, "take-backup"), { recursive: true });
   await mkdir(join(root, "take-ABC123"));
   await writeFile(join(root, "take-ABC123", "keep"), "unrelated");
   await symlink(take, join(root, "take-DEF456"));
@@ -184,6 +185,8 @@ test("only a successful rerender retires finished external takes and their sidec
   expect(entries).toContain("take-DEF456");
   expect(entries).not.toContain(basename(take));
   expect(entries).not.toContain(failed!);
+  expect(entries).toContain("take-backup");
+  expect(await readFile(join(root, "take-backup", "sidecar"), "utf8")).toBe("previous");
 });
 
 test("bakeoff rejects normalized collisions before creating jobs", async () => {
