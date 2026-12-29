@@ -756,3 +756,21 @@ test("PACE-02: a spared read starts when all_speech stops its parked predecessor
   expect(h.indices("session-1-2")).toEqual([0]);
   h.replay();
 });
+test("stop reports the same timed word as resync immediately after a seek", async () => {
+  const h = harness(1, [units[0]]);
+  const publish = h.publication.piece;
+  h.publication.piece = async (audio, context, signal) => ({
+    ...await publish(audio, context, signal),
+    words: [
+      { index: 0, start_ms: 0, end_ms: 5, timing: "estimated" },
+      { index: 1, start_ms: 5, end_ms: 10, timing: "estimated" },
+    ],
+  });
+  h.script(); h.session.send(request); await h.tick();
+  const control = { protocol: "nl.engine/1", type: "control", session_id: "session-1-1" };
+  h.session.send({ ...control, command_id: "seek-one", op: "seek", args: { word_index: 1 } });
+  h.session.send({ ...control, command_id: "snapshot-one", op: "resync", args: {} });
+  h.stop();
+  expect(h.events().find(e => e.type === "snapshot")?.sessions).toMatchObject([{ audio_ms: 5, word_index: 1 }]);
+  expect(h.events().find(e => e.type === "outcome")).toMatchObject({ stopped_at_ms: 5, word_index: 1 });
+});
