@@ -189,7 +189,15 @@ test("a switch mid-save freezes the outbox; on return it is uncertain until a re
 });
 
 test("review: returning before original save commits must not fork the outbox", async () => {
-  const h = createHarness(); h.latency = 300;
+  const h = createHarness();
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+  const writes: Promise<unknown>[] = [];
+  const mutate = h.mutate;
+  h.mutate = (write, account) => op => {
+    const pending = gate.then(() => mutate(write, account)(op));
+    writes.push(pending);
+    return pending;
+  };
   await mount(<View h={h} account="alice" key="alice" />);
   await type(Q, "One logical edit");
   act(() => button(Q, "Save").click());
@@ -197,7 +205,10 @@ test("review: returning before original save commits must not fork the outbox", 
   await mount(<View h={h} account="alice" key="alice" />);
   expect(state(Q)).toBe("uncertain"); // fix round 2: a null receipt keeps the original operation and uncertainty
   act(() => button(Q, "Save").click());
-  await new Promise(r => setTimeout(r, 350)); await flush();
+  expect(writes).toHaveLength(2);
+  release();
+  await Promise.all(writes);
+  await flush();
   const head = (await h.heads("alice"))
     .find(x => x.questionId === Q && x.field === "answer")!;
   console.log("REVIEW-RACE", JSON.stringify({

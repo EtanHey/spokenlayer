@@ -9,7 +9,7 @@ import { ScriptedPlayer, ScriptedSpawn } from "../../src/engine/conformance/fake
 import { ScriptedHost } from "../../src/engine/conformance/host-stub";
 import engine from "../../src/engine/conformance/engine-binding";
 import { FakeClock } from "../../src/engine/conformance/clock";
-import { runCase } from "../../src/engine/conformance/runner";
+import { registry, runCase } from "../../src/engine/conformance/runner";
 import { engineCases, hello } from "../../src/engine/conformance/engine-cases";
 const root = resolve(import.meta.dir, "../..");
 const runtime = process.env.CONFORMANCE_BUN ?? process.execPath;
@@ -20,7 +20,12 @@ async function proof(id: string) {
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   expect(err).toBe(""); expect(code).toBe(id === "engine" ? 0 : 1);
   const report = JSON.parse(out);
-  expect(report.rows.filter((r: { result: string }) => r.result === "fail").map((r: { id: string }) => r.id)).toEqual(id === "engine" ? [] : JSON.parse(readFileSync(resolve(root, `src/engine/conformance/${name}.fail-set.json`), "utf8")));
+  const failures: string[] = id === "engine" ? [] : JSON.parse(readFileSync(resolve(root, `src/engine/conformance/${name}.fail-set.json`), "utf8"));
+  expect(report.rows.map(({ id, result }: { id: string; result: string }) => ({ id, result }))).toEqual(
+    [...registry].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      .map(row => ({ id: row.id, result: !row.active ? "inactive" : failures.includes(row.id) ? "fail" : "pass" })),
+  );
+  expect(report.rows.filter((r: { result: string }) => r.result === "fail").map((r: { id: string }) => r.id)).toEqual(failures);
   if (process.platform === "darwin") expect(report.containment).toBe("macos-sandbox");
 }
 test("engine binding: the packaged entry passes the active cases under containment", () => proof("engine"));
