@@ -1,5 +1,6 @@
 import { hello } from "../../../src/engine/conformance/engine-cases";
 import { startMs } from "../../../src/engine/publication/time";
+import { createPublication } from "../../../src/engine/publication/publication";
 import { nextSynthesisIndex } from "../../../src/engine/reducer/pacing";
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -795,4 +796,120 @@ test("stop reports the same timed word as resync immediately after a seek", asyn
   h.stop();
   expect(h.events().find(e => e.type === "snapshot")?.sessions).toMatchObject([{ audio_ms: 5, word_index: 1 }]);
   expect(h.events().find(e => e.type === "outcome")).toMatchObject({ stopped_at_ms: 5, word_index: 1 });
+});
+
+async function measuredRead(firstEnd = 500, secondStart = 500) {
+  const h = harness(1, [units[0]]);
+  h.publication.piece = createPublication({
+    async put() { return { handle: "audio", lease_id: "lease", format: "wav" }; },
+    release() { return { kind: "released" }; }, async commit() {},
+  }).piece;
+  const words = [
+    { text: "Synthetic", offset_ms: 0, duration_ms: firstEnd },
+    { text: "heading", offset_ms: secondStart, duration_ms: 1000 - secondStart },
+  ];
+  h.backend.script([{ latency_ms: 1, late_after_cancel: false,
+    result: { kind: "audio", ...pcmAudio(1000, 1000, 1000, { words }) } }]);
+  h.session.send(request); await h.tick();
+  expect(h.events().find(e => e.type === "piece_ready")?.words).toEqual([
+    { index: 0, start_ms: 0, end_ms: firstEnd, timing: "measured" },
+    { index: 1, start_ms: secondStart, end_ms: 1000, timing: "measured" },
+  ]);
+  h.feedback("spawned"); h.feedback("first_sample");
+  const control = { protocol: "nl.engine/1", type: "control", session_id: "session-1-1" };
+  const exit = { ...control, type: "player_feedback", player_instance_id: "host-player", control_epoch: 1,
+    piece_index: 0, edge: "exited", source: "player_reported", t_mono_ms: h.clock.monotonic() };
+  return { ...h, control, exit };
+}
+
+for (const [name, from, report, expected, word] of [
+  ["no seek", null, 750, 750, 1],
+  ["earlier than seek", 750, 250, 250, 0],
+  ["past delivered end", 750, 1200, 1000, 0],
+  ["before zero", 750, -1, 0, 0],
+] as const) test(`player exit: failed at the reported position, ${name}`, async () => {
+  const h = await measuredRead();
+  if (from !== null) h.session.send({ ...h.control, op: "seek", command_id: "seek", args: { audio_ms: from } });
+  h.session.send({ ...h.exit, exit: { status: "failed", stopped_at_ms: report } });
+  expect(h.events().filter(e => e.type === "outcome")).toHaveLength(1);
+  h.session.send({ ...h.exit, exit: { status: "failed", stopped_at_ms: 400 } });
+  expect(h.events().filter(e => e.type === "error")).toEqual([]);
+  expect(h.events().filter(e => e.type === "outcome")).toMatchObject([
+    { playback: { reason: "player_failed" }, heard: true, stopped_at_ms: expected, word_index: word },
+  ]);
+});
+
+test("player exit: no position, stale epoch and replaced player leave the current read alone", async () => {
+  const h = await measuredRead();
+  h.session.send({ ...h.control, op: "seek", command_id: "seek", args: { audio_ms: 750 } });
+  h.session.send(h.exit); // No exit record at all.
+  h.session.send({ ...h.exit, exit: { status: "failed" } });
+  h.session.send({ ...h.exit, edge: "spawned", player_instance_id: "next", control_epoch: 2 });
+  for (const control_epoch of [1, 2])
+    h.session.send({ ...h.exit, control_epoch, exit: { status: "failed", stopped_at_ms: 250 } });
+  expect(h.events().filter(e => e.type === "error").map(e => e.code)).toEqual(["INVALID_REQUEST", "STALE_EPOCH", "STALE_EPOCH"]);
+  expect(h.events().some(e => e.type === "outcome")).toBe(false);
+  h.stop();
+  expect(h.events().at(-1)).toMatchObject({ type: "outcome", playback: { reason: "stop" }, stopped_at_ms: 750, word_index: 1 });
+});
+
+test("player exit: final natural EOF also reports its position", async () => {
+  const h = await measuredRead();
+  h.session.send({ ...h.exit, exit: { status: "completed", stopped_at_ms: 1000 } });
+  expect(h.events().at(-1)).toMatchObject({ type: "outcome", playback: { reason: "completed" }, stopped_at_ms: 1000, word_index: 0 });
+});
+
+function checkSnapshotAndStop(h: Awaited<ReturnType<typeof measuredRead>>, audio_ms: number, word_index: number) {
+  h.session.send({ ...h.control, op: "resync", command_id: "sync", args: {} });
+  h.stop();
+  expect({
+    snapshot: h.events().find(e => e.type === "snapshot")?.sessions,
+    outcome: h.events().find(e => e.type === "outcome"),
+  }).toMatchObject({
+    snapshot: [{ audio_ms, word_index }],
+    outcome: { playback: { reason: "stop" }, stopped_at_ms: audio_ms, word_index },
+  });
+}
+
+for (const [name, firstEnd, secondStart, index] of [
+  ["10 ms overlap", 510, 500, 1],
+  ["equal starts, second word", 510, 0, 1],
+  ["equal starts, first word", 510, 0, 0],
+  ["contiguous", 500, 500, 1],
+] as const) test(`word cursor: accepted seek round-trips through resync and stop, ${name}`, async () => {
+  const h = await measuredRead(firstEnd, secondStart);
+  const offset = index === 0 ? 0 : secondStart;
+  h.session.send({ ...h.control, op: "seek", command_id: "word", args: { word_index: index } });
+  expect(h.events().at(-1)).toMatchObject({ type: "control_ack", outcome: "accept", offset_ms: offset, clamped: false });
+  checkSnapshotAndStop(h, offset, index);
+});
+
+test("word cursor: a refused seek and pause do not replace the accepted word", async () => {
+  const h = await measuredRead(510);
+  h.session.send({ ...h.control, op: "seek", command_id: "word", args: { word_index: 1 } });
+  h.session.send({ ...h.control, op: "seek", command_id: "missing", args: { word_index: 2 } });
+  expect(h.events().at(-1)).toMatchObject({ type: "control_ack", outcome: "reject" });
+  h.session.send({ ...h.control, op: "pause", command_id: "pause", args: { owner: "user" } });
+  expect(h.events().at(-1)).toMatchObject({ type: "control_ack", outcome: "accept" });
+  checkSnapshotAndStop(h, 500, 1);
+});
+
+for (const [name, firstEnd, secondStart, offset, word] of [
+  ["overlap at the same offset", 510, 500, 500, 0],
+  ["gap", 400, 600, 500, 0],
+  ["inside the second word", 510, 500, 510, 1],
+  ["exclusive end", 510, 500, 1000, 0],
+] as const) test(`word cursor: an audio seek replaces the word seek, ${name}`, async () => {
+  const h = await measuredRead(firstEnd, secondStart);
+  h.session.send({ ...h.control, op: "seek", command_id: "word", args: { word_index: 1 } });
+  h.session.send({ ...h.control, op: "seek", command_id: "time", args: { audio_ms: offset } });
+  expect(h.events().at(-1)).toMatchObject({ type: "control_ack", outcome: "accept", offset_ms: offset });
+  checkSnapshotAndStop(h, offset, word);
+});
+
+test("word cursor: a player failure at another offset uses the reported word", async () => {
+  const h = await measuredRead(510);
+  h.session.send({ ...h.control, op: "seek", command_id: "word", args: { word_index: 1 } });
+  h.session.send({ ...h.exit, exit: { status: "failed", stopped_at_ms: 250 } });
+  expect(h.events().at(-1)).toMatchObject({ type: "outcome", playback: { reason: "player_failed" }, stopped_at_ms: 250, word_index: 0 });
 });

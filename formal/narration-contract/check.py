@@ -14,7 +14,7 @@ ROOT = HERE.parents[1]
 OUT = Path(tempfile.mkdtemp(prefix="nl-contract-"))
 INPUTS = OUT / "inputs"
 INPUTS.mkdir()
-NAMES = {"NarrationContract.tla", "SourceTrace.tla", "DrainProgress.tla", "check.py", "check.sh", "source-probe.ts", "coverage.json"}
+NAMES = {"NarrationContract.tla", "ReadPosition.tla", "SourceTrace.tla", "DrainProgress.tla", "check.py", "check.sh", "source-probe.ts", "coverage.json"}
 hashes = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in NAMES}
 for name in NAMES:
     shutil.copy(HERE / name, INPUTS)
@@ -133,6 +133,10 @@ for variant, function, unlink in [("baseline", None, None),
         "LegacyExclusive", "LegacyExclusive" if function else None)
 require(source.read_text() == original, "Scratch source was not restored")
 
+position_checks = "ExitPosition WordLanding"
+tlc("position-safe", "ReadPosition", 'Mutant = "none"', position_checks)
+tlc("old-position", "ReadPosition", 'Mutant = "old-position"', position_checks, "ExitPosition")
+tlc("first-match", "ReadPosition", 'Mutant = "first-match"', position_checks, "WordLanding")
 output = tlc("contract-safe", "NarrationContract", 'Mutant = "none"', INVARIANTS)
 actions = {name: {"distinct": int(distinct), "transitions": int(total)}
            for name, distinct, total in re.findall(

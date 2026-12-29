@@ -3,7 +3,7 @@
   "sync_commit": "78d4ec46d3ded56275cbc2a105add830cb413151",
   "source_sha256": {
     "src/job-store.ts": "fa5f5dc5198ef475793c24afc99ffdd7ebc2ca1c902967b31a9eb087efefe20c",
-    "src/engine/reducer/session.ts": "d605609f86258d1f38a28cb847dd7ac3f340e4b7d500960864b9d5092eae7ccc"
+    "src/engine/reducer/session.ts": "c4f829a7e2ebf9338beb94fd03455225c04e489cec8338f42cd11269fabf0ad3"
   },
   "source_backed": {
     "LegacyExclusive": "src/job-store.ts:170-179 markDone/markFailed; sequential awaited calls only; observed filesystem markers feed SourceTrace.tla"
@@ -87,7 +87,8 @@
     "scope": "S2a pure reducer only; no real engine/player/journal/History acceptance; I05-I10 unchanged design-level",
     "source": "src/engine/reducer/session.ts",
     "tests": "tests/engine/reducer/session.test.ts",
-    "exhaustive": "Depth 4, 40-input alphabet (including admit, refuse, duplicate accept and failure-with-error), three reachable two-piece/two-session seeds with one authority each; 7876923 represented prefixes, 46613 visits, 40762 distinct states; previous failed exits, final-piece and control-player fences asserted",
+    "exhaustive": "Depth 4, 40-input alphabet (including admit, refuse, duplicate accept and failure-with-error), three reachable two-piece/two-session seeds with one authority each; 7876923 represented prefixes, 46620 visits, 40769 distinct states; previous failed exits, final-piece and control-player fences asserted",
+    "position": "ReadPosition.tla models accepted seeks and terminal reports. ExitPosition fails under old-position and WordLanding under first-match. Session tests exercise the wire and publication, A1 covers the previous player. Identity and exit acceptance are outside this small model.",
     "proof_command": "bun test tests/engine/reducer; scratch each source mutation below, require its named test red, restore staged git bytes, rerun green",
     "invariants": {
       "I01": {

@@ -266,3 +266,29 @@ fails; restored, it passes. The session's wake of a read parked behind another
 read (`src/engine/session/session.ts`) lies outside the synchronized sources; its
 order is proved by `a spared read starts when all_speech stops its parked
 predecessor via another read` and the mutation row `session-spared-read-wake`.
+
+## Terminal player position
+
+`ReadPosition.tla` starts after first sample and models an accepted terminal
+`Exit`. The reducer records the reported absolute offset bounded to the delivered
+prefix before computing the outcome word, including when the report precedes a
+seek. This applies to a current failure, the A1 same-epoch previous failure and
+guarded final EOF. Stale feedback, nonterminal exits and repeated terminals do
+not move the cursor. Identity, eligibility and I01-I04 guards are unchanged.
+The `old-position` setting violates `ExitPosition`. Retaining the old offset in
+the reducer fails the session `player exit` and reducer A1 tests.
+At depth four the same 7,876,923 prefixes now visit 46,620 states, 40,769
+distinct. Seven pairs of stale control receipts distinguish a cursor captured
+before final EOF from one captured afterwards. The source hash tracks this change.
+
+## Word seeks at overlapping times
+
+`ReadPosition.tla` distinguishes a word seek from a time seek. The two measured
+words can overlap, share a start, or leave a gap. The `first-match` setting
+violates `WordLanding` when both words start at zero. The reducer retains the
+accepted word index outside the wire cursor and gives it priority only at that
+word's start in the current piece, inside its half-open interval. An audio seek
+clears the choice even at the same time. Resync and outcome otherwise use the
+first covering word or zero (R86). Restoring the old reducer fails both events
+in the `word cursor` tests. The source hash includes the selection rule.
+The exhaustive alphabet uses audio seeks only. Its bounds and counts are unchanged.

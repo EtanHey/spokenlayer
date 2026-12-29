@@ -7,6 +7,7 @@ type Playback = Message<"outcome">["playback"]["reason"];
 type Receipt = { command: Message<"control">; ack: Message<"control_ack"> };
 export type SessionState = Identity & {
   pause_owner?: "user" | "f5" | "ask";
+  seek_word_index?: number;
   released_leases?: string[];
   request: Message<"narrate">; plan: Body<Message<"plan">>;
   synthesis_reason?: "synth_timeout";
@@ -38,6 +39,12 @@ export type Effect = { kind: "plan"; request: Message<"narrate"> } | { kind: "em
   | { kind: "reject"; reason: "HOST_REANCHOR" | "UNKNOWN_SESSION" | "TERMINAL" | "INVALID_REFUSAL" };
 function currentWordIndex(read: SessionState): number {
   const offset = read.current.audio_ms;
+  // A timestamp alone cannot distinguish overlapping words, even at equal starts.
+  if (read.seek_word_index !== undefined) {
+    const piece = read.delivered.find(p => p.index === read.current.piece_index);
+    const sought = piece?.words.find(w => w.index === read.seek_word_index);
+    if (sought && sought.start_ms === offset && offset < sought.end_ms) return sought.index;
+  }
   for (const piece of read.delivered) {
     const word = piece.words.find(w => w.start_ms <= offset && offset < w.end_ms);
     if (word) return word.index;
@@ -143,7 +150,11 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
     if (s.generation === "running") { s.generation = "cancelled"; s.fenced = true; effects.push({ kind: "backend", identity, op: "cancel" }); }
     if (s.playback === null) s.playback = reason === "stop" && !s.started ? "stop_preparing" : reason;
   }
-  function anchor(target: Current) { s.previous = null; s.current = { ...target, session_id, control_epoch: engine.epoch_authority === "engine" ? s.current.control_epoch + 1 : target.control_epoch }; }
+  function anchor(target: Current) {
+    if (target.audio_ms !== s.current.audio_ms || target.piece_index !== s.current.piece_index) delete s.seek_word_index;
+    s.previous = null;
+    s.current = { ...target, session_id, control_epoch: engine.epoch_authority === "engine" ? s.current.control_epoch + 1 : target.control_epoch };
+  }
   if (input.kind === "control") {
     const c = input.command, previous = s.receipts.find(r => r.command.command_id === c.command_id);
     // Contract L158: replay the first answer without allocating another seq.
@@ -180,6 +191,10 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
     } else if (c.op === "seek") {
       if (input.seek?.kind === "reject" || input.seek?.kind === "noop") { answer = input.seek.kind; reason = input.seek.reason; }
       else anchor(input.target); // I09: seeking preserves the pause and its owner.
+      if (answer === "accept") {
+        if ("word_index" in c.args) s.seek_word_index = c.args.word_index;
+        else delete s.seek_word_index;
+      }
     }
     else { answer = "reject"; reason = "control outside S2a"; }
     const ack: Message<"control_ack"> = { protocol: "nl.engine/1", type: "control_ack", owner_epoch: engine.owner_epoch, seq: engine.seq + 1, command_id: c.command_id, outcome: answer, control_epoch: s.current.control_epoch, ...(reason ? { reason } : {}), ...(c.op === "seek" && answer === "accept" ? { offset_ms: s.current.audio_ms, clamped: input.seek?.kind === "accept" ? input.seek.clamped : false } : {}), ...(stale ? { current: s.current } : {}) };
@@ -257,7 +272,6 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
         const previousExit = f.edge === "exited" && !moved && s.previous?.player_instance_id === f.player_instance_id && s.previous.piece_index === f.piece_index;
         if (previousExit) {
           s.previous = null;
-          if (f.exit?.status === "failed") { stop("stop"); s.playback = "player_failed"; }
         } else {
           const next = f.piece_index === s.current.piece_index + 1;
           const restart = f.piece_index === s.current.piece_index && (f.player_instance_id === s.current.player_instance_id || f.control_epoch > s.job_epoch);
@@ -269,12 +283,14 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
           if (f.piece_index !== s.current.piece_index) return { state, effects: [] };
           if (moved) s.previous = null;
           if (engine.epoch_authority === "host") { if (s.current.control_epoch !== f.control_epoch) s.current = { ...s.current, control_epoch: f.control_epoch }; s.job_epoch = f.control_epoch; }
-        if (f.edge === "first_sample" && s.delivered.some(p => p.index === f.piece_index)) s.started = true;
+          if (f.edge === "first_sample" && s.delivered.some(p => p.index === f.piece_index)) s.started = true;
+        }
         if (f.edge === "exited" && f.exit) {
           // I04 / Feedback: natural EOF requires actual start and ALL delivered pieces.
-          if (f.exit.status === "completed" && s.started && s.delivered.length === s.plan.pieces.length && f.piece_index === s.plan.pieces.at(-1)?.index) { s.eof = true; s.playback = "completed"; }
+          if (!previousExit && f.exit.status === "completed" && s.started && s.delivered.length === s.plan.pieces.length && f.piece_index === s.plan.pieces.at(-1)?.index) { s.eof = true; s.playback = "completed"; }
           else if (f.exit.status === "failed") { stop("stop"); s.playback = "player_failed"; }
-        }
+          // Only an accepted terminal exit replaces the seek position, even if earlier.
+          if (s.playback !== null) s.current = { ...s.current, audio_ms: Math.max(0, Math.min(f.exit.stopped_at_ms, s.known_ms)) };
         }
       }
     }

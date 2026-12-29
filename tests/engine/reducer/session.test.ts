@@ -151,6 +151,7 @@ test("A1: previous player exits settle in both orders with distinct and reused i
     const r = reduce(run(s, ...(spawnFirst ? [spawn, spawn] : [exit])), spawnFirst ? exit : spawn);
     expect(r.effects.some(e => e.kind === "emit" && e.event.type === "error")).toBe(false);
     expect(view(r.state).playback).toBe(status === "failed" ? "player_failed" : null);
+    if (status === "failed") expect(view(r.state).outcome?.stopped_at_ms).toBe(10);
     if (spawnFirst) expect(view(r.state).previous).toBeNull();
   }
 });
@@ -291,7 +292,8 @@ test("exhaustive: I01 I02 I03 I04 and guards through depth 4 with two-piece sess
     frontier = next;
   }
   console.log(`exhaustive depth=4 alphabet=${alphabet.length} scripts=${scripts} visits=${visits} distinct=${distinct.size} wall_ms=${(performance.now() - start).toFixed(1)}`);
-  expect(visits).toBe(46613); expect(distinct.size).toBe(40762);
+  // A stale control receipt now distinguishes its position before vs after final exit.
+  expect(visits).toBe(46620); expect(distinct.size).toBe(40769);
   expect(scripts).toBe(7876923);
   expect(scripts).toBe(3 * (1 + alphabet.length + alphabet.length ** 2 + alphabet.length ** 3 + alphabet.length ** 4));
 }, 20000);
@@ -585,7 +587,28 @@ test("resync R86: word holder comes from delivered timing, with zero in a gap", 
     const state = { ...s, sessions: { ...s.sessions, [identity.session_id]: { ...view(s), current: { ...view(s).current, audio_ms } } } };
     const r = reduce(state, { kind: "control", command: { protocol: "nl.engine/1", type: "control", command_id: "word-sync", session_id: identity.session_id, op: "resync", args: {} }, target: current });
     expect(r.effects).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: "snapshot", sessions: [expect.objectContaining({ audio_ms, word_index })] }) }));
+    expect(view(run(state, stop)).outcome).toMatchObject({ stopped_at_ms: audio_ms, word_index });
   }
+});
+
+test("word cursor: a delivered piece without words has index zero in both events", () => {
+  const s = run(accepted(), piece());
+  const r = reduce(s, { kind: "control", command: { protocol: "nl.engine/1", type: "control", command_id: "sync", session_id: identity.session_id, op: "resync", args: {} }, target: current });
+  expect(r.effects[1]).toMatchObject({ event: { type: "snapshot", sessions: [{ audio_ms: 0, word_index: 0 }] } });
+  expect(view(run(r.state, stop)).outcome).toMatchObject({ stopped_at_ms: 0, word_index: 0 });
+});
+
+test("word cursor: returning to the same time after a restart does not revive a word seek", () => {
+  const delivered = piece(); if (delivered.kind !== "backend" || delivered.result.kind !== "piece") throw Error("fixture");
+  delivered.result.piece.words = [
+    { index: 0, start_ms: 0, end_ms: 6, timing: "measured" },
+    { index: 1, start_ms: 5, end_ms: 10, timing: "measured" },
+  ];
+  const target = { ...current, audio_ms: 5 };
+  const sought = run(accepted(), delivered, { ...seek, command: { ...seek.command, args: { word_index: 1 } }, target });
+  const restart = { kind: "reanchor", session_id: identity.session_id, reason: "restart", target } satisfies Input;
+  expect(view(run(sought, restart, stop)).outcome).toMatchObject({ stopped_at_ms: 5, word_index: 1 });
+  expect(view(run(sought, { ...restart, target: current }, restart, stop)).outcome).toMatchObject({ stopped_at_ms: 5, word_index: 0 });
 });
 
 test("resync R89: mismatched epoch and player never refuse a known session", () => {
