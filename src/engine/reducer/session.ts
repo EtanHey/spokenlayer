@@ -36,6 +36,14 @@ export type Input<A extends Authority = Authority> =
 export type Effect = { kind: "plan"; request: Message<"narrate"> } | { kind: "emit" | "replay"; event: Event }
   | { kind: "backend"; identity: Identity; op: "start" | "cancel" }
   | { kind: "reject"; reason: "HOST_REANCHOR" | "UNKNOWN_SESSION" | "TERMINAL" | "INVALID_REFUSAL" };
+function currentWordIndex(read: SessionState): number {
+  const offset = read.current.audio_ms;
+  for (const piece of read.delivered) {
+    const word = piece.words.find(w => w.start_ms <= offset && offset < w.end_ms);
+    if (word) return word.index;
+  }
+  return 0;
+}
 function key(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(key).join(",")}]`;
   if (value && typeof value === "object") return `{${Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${key(v)}`).join(",")}}`;
@@ -185,7 +193,7 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
         phase: !read.started ? "preparing" : read.pause_owner !== undefined ? "paused" : "playing",
         control_epoch: read.current.control_epoch, player_instance_id: read.current.player_instance_id,
         audio_ms: read.current.audio_ms,
-        word_index: read.delivered.flatMap(p => p.words).find(w => w.start_ms <= read.current.audio_ms && read.current.audio_ms < w.end_ms)?.index ?? 0,
+        word_index: currentWordIndex(read),
         pieces_ready: read.delivered.length, last_seq: engine.session_seqs[read.session_id],
       })) });
       for (const read of live) {
@@ -273,7 +281,7 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
   }
   // I01 / Step: independent immutable terminals; publication failure may follow natural EOF.
   if (!s.outcome && s.generation !== "running" && s.playback !== null) {
-    const body: Body<Message<"outcome">> = { type: "outcome", session_id, playback: { reason: s.playback }, generation: { status: s.generation, ...(s.synthesis_reason ? { reason: s.synthesis_reason } : {}) }, stopped_at_ms: s.current.audio_ms, word_index: 0, heard: s.started, physical: "unknown",
+    const body: Body<Message<"outcome">> = { type: "outcome", session_id, playback: { reason: s.playback }, generation: { status: s.generation, ...(s.synthesis_reason ? { reason: s.synthesis_reason } : {}) }, stopped_at_ms: s.current.audio_ms, word_index: currentWordIndex(s), heard: s.started, physical: "unknown",
       missing_piece_indices: s.plan.pieces.filter(p => !s.delivered.some(d => d.index === p.index)).map(p => p.index), history: { route: "host", state: "unconfirmed", reason: "mirror" }, artifacts: s.delivered.filter(p => !s.released_leases?.includes(p.artifact.lease_id)).map(p => ({ piece_id: p.piece_id, handle: p.artifact.handle, lease_id: p.artifact.lease_id })) };
     s.outcome = { ...body, protocol: "nl.engine/1", owner_epoch: engine.owner_epoch, seq: engine.seq + 1 }; emit(body);
   }

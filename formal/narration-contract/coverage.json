@@ -3,7 +3,7 @@
   "sync_commit": "78d4ec46d3ded56275cbc2a105add830cb413151",
   "source_sha256": {
     "src/job-store.ts": "fa5f5dc5198ef475793c24afc99ffdd7ebc2ca1c902967b31a9eb087efefe20c",
-    "src/engine/reducer/session.ts": "5a75270f519ef9d6cb5c36b7eb2664bccdf172e948514453736eddf04db0932d"
+    "src/engine/reducer/session.ts": "d605609f86258d1f38a28cb847dd7ac3f340e4b7d500960864b9d5092eae7ccc"
   },
   "source_backed": {
     "LegacyExclusive": "src/job-store.ts:170-179 markDone/markFailed; sequential awaited calls only; observed filesystem markers feed SourceTrace.tla"

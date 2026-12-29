@@ -742,3 +742,35 @@ test("BIND-03: waiting bound clock fault fails only the waiter", async () => {
   expect(h.events().filter(e => e.type === "error")).toMatchObject([{ code: "HOST_CALLBACK_FAILED", phase: "synthesize", session_id: "session-1-2" }]);
   expect(h.events().filter(e => e.type === "outcome")).toMatchObject([{ session_id: "session-1-1", playback: { reason: "stop_preparing" } }, { session_id: "session-1-2", generation: { status: "failed" }, playback: { reason: "synth_failed" } }]);
 });
+test("a spared read starts when all_speech stops its parked predecessor via another read", async () => {
+  const h = pacing(1);
+  h.session.send(request); await h.tick();
+  expect(h.indices()).toEqual([0, 1]);
+  h.session.send(queued);
+  h.session.send({ ...request, request_id: "req-three", idempotency_key: "key-three" });
+  await h.tick();
+  expect(h.indices("session-1-2")).toEqual([]);
+  h.session.send({ protocol: "nl.engine/1", type: "control", command_id: "stop-all", session_id: "session-1-3",
+    op: "stop", args: { scope: "all_speech", reason: "stop", except_sessions: ["session-1-2"] } });
+  await h.tick();
+  expect(h.indices("session-1-2")).toEqual([0]);
+  h.replay();
+});
+test("stop reports the same timed word as resync immediately after a seek", async () => {
+  const h = harness(1, [units[0]]);
+  const publish = h.publication.piece;
+  h.publication.piece = async (audio, context, signal) => ({
+    ...await publish(audio, context, signal),
+    words: [
+      { index: 0, start_ms: 0, end_ms: 5, timing: "estimated" },
+      { index: 1, start_ms: 5, end_ms: 10, timing: "estimated" },
+    ],
+  });
+  h.script(); h.session.send(request); await h.tick();
+  const control = { protocol: "nl.engine/1", type: "control", session_id: "session-1-1" };
+  h.session.send({ ...control, command_id: "seek-one", op: "seek", args: { word_index: 1 } });
+  h.session.send({ ...control, command_id: "snapshot-one", op: "resync", args: {} });
+  h.stop();
+  expect(h.events().find(e => e.type === "snapshot")?.sessions).toMatchObject([{ audio_ms: 5, word_index: 1 }]);
+  expect(h.events().find(e => e.type === "outcome")).toMatchObject({ stopped_at_ms: 5, word_index: 1 });
+});

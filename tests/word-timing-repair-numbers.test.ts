@@ -273,3 +273,7 @@ test("a real mismatch: script '$5' is not matched to a heard 'five percent'", ()
 
   expect(spans(result.words).slice(2, 3)).toEqual([["5", 0.7, 1.8]]);
 });
+
+test("an inherited name is not a numeric scale", () => {
+  expect(transcriptionNumberKeys(["one", "constructor"])).toEqual([]);
+});

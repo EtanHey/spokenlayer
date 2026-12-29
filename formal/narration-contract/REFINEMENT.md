@@ -252,3 +252,17 @@ abstract synthesis/publication transition, not the wire phase. No action or mode
 variable changes. Generation failure, fencing, first-terminal playback preservation
 and the I01-I04 guards are unchanged. The reducer diff adds only the error type
 and diagnostic phase selection; the source hash is synchronized on that basis.
+
+## Audit repair: the word reported by a stop
+
+The terminal outcome's `word_index` now uses the same `current.audio_ms` lookup as
+the resync snapshot (`currentWordIndex`); it was the constant 0. `word_index` is a
+wire field and not a model variable, and no guard, generation, playback, fence or
+lease transition reads it. The reducer diff adds only that lookup and its two
+uses. No action or model variable changes, and I01-I04 are unchanged; the source
+hash is synchronized on that basis. Scratch proof: with the constant put back in
+the outcome, `stop reports the same timed word as resync immediately after a seek`
+fails; restored, it passes. The session's wake of a read parked behind another
+read (`src/engine/session/session.ts`) lies outside the synchronized sources; its
+order is proved by `a spared read starts when all_speech stops its parked
+predecessor via another read` and the mutation row `session-spared-read-wake`.
