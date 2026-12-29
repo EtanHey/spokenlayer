@@ -486,7 +486,7 @@ test("VoiceLayer Qwen3 adapter retries a runaway generated chunk before failing 
 test("VoiceLayer Qwen3 adapter cleans audio before duration probing and alignment", async () => {
   const dataDir = createTempDir();
   const cleanedInputs: string[] = [];
-  let probedPath = "";
+  const probes: { path: string; bytes: string }[] = [];
   let alignedPath = "";
   const fetchMock = async (): Promise<Response> =>
     new Response(
@@ -524,7 +524,7 @@ test("VoiceLayer Qwen3 adapter cleans audio before duration probing and alignmen
           await writeFile(outputPath, "clean audio", "utf8");
         },
         audio_duration_probe: async (audioPath) => {
-          probedPath = audioPath;
+          probes.push({ path: audioPath, bytes: await Bun.file(audioPath).text() });
           return 1.8;
         },
         word_timing_provider: async ({ audioPath }) => {
@@ -536,7 +536,10 @@ test("VoiceLayer Qwen3 adapter cleans audio before duration probing and alignmen
 
     expect(cleanedInputs).toHaveLength(1);
     expect(await Bun.file(result.audio_path).text()).toBe("clean audio");
-    expect(probedPath).toBe(result.audio_path);
+    expect(probes).toEqual([
+      { path: result.audio_path, bytes: "clean audio" },
+      { path: result.audio_path, bytes: "clean audio" },
+    ]);
     expect(alignedPath).toBe(result.audio_path);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
