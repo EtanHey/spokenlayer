@@ -166,6 +166,30 @@ test("--script matches the full segment across cues and rejects a changed or mis
   expect(checkDisplay(display(""), script).status).toBe("FAIL");
 });
 
+for (const [written, cues, expected] of [
+  ["now—then", ["now—", "then"], "PASS"],
+  ["Mary-Kate", ["Mary-", "Kate"], "PASS"],
+  ["don't", ["don’t"], "PASS"],
+  ["now—then", ["now—"], "FAIL"],
+  ["now—then", ["now—", "later"], "FAIL"],
+] as const) {
+  test(`display punctuation: ${written} as ${cues.join(" | ")} should ${expected}`, () => {
+    const start = "one two three four five six seven eight nine ten eleven twelve";
+    const end = "a b c d e f g h i j k l";
+    const script = `## Segment c1q\n${start} ${written} ${end}\n---`;
+    const display = JSON.stringify({ cues: [start, ...cues, end].map(text => ({ text })) });
+    expect(checkDisplay(display, script).status).toBe(expected);
+  });
+}
+
+for (const footer of ["| Voice | Role |", "> Credits"]) {
+  test(`last segment excludes footer ${footer}`, () => {
+    const script = `## Segment c1q\nQuestion?\n## Segment c1a\nAnswer.\n${footer}\nMore metadata`;
+    expect(checkDisplay(tinyHtml("Question? Answer.", []), script).status).toBe("PASS");
+    expect(checkDisplay(tinyHtml("Question?", []), script).status).toBe("FAIL");
+  });
+}
+
 test("--script segment presence: a substituted segment word fails the gate", () => {
   // Display faithfully shows c1q but NOT c1a (substituted text).
   const html = tinyHtml(
