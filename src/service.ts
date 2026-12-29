@@ -1,5 +1,5 @@
 import type { ExternalCommandConfig, VoiceLayerQwen3Config } from "./core/render-types.js";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { readEnv } from "./core/env.js";
@@ -215,6 +215,10 @@ export async function createJobFromFile(jobFilePath: string, dataDir = getDataDi
 }
 
 export async function getStatusSummary(jobId: string, dataDir = getDataDir()): Promise<StatusSummary> {
+  return updateJob(pathsForJob(jobId, dataDir).jobPath, () => readStatusSummary(jobId, dataDir));
+}
+
+async function readStatusSummary(jobId: string, dataDir: string): Promise<StatusSummary> {
   const status = await getStatus(jobId, dataDir);
   if (!status) {
     throw new Error(`Status not found for job: ${jobId}`);
@@ -223,8 +227,8 @@ export async function getStatusSummary(jobId: string, dataDir = getDataDir()): P
   const manifest = await getManifest(jobId, dataDir);
   return {
     status,
-    done: await fileExists(paths.donePath),
-    failed: await fileExists(paths.failedPath),
+    done: status.status === "done" && await fileExists(paths.donePath),
+    failed: status.status === "failed" && await fileExists(paths.failedPath),
     manifest_exists: Boolean(manifest),
     manifest,
   };
@@ -314,7 +318,12 @@ async function renderCurrentJob(jobId: string, dataDir: string, config?: Rendere
     progress: { completed_segments: 0, total_segments: job.segments.length },
     errors: [],
   };
-  await publish(() => writeStatus(jobId, status, dataDir));
+  await publish(async () => {
+    await rm(paths.donePath, { force: true });
+    await rm(paths.failedPath, { force: true });
+    await writeManifest(jobId, manifest, dataDir);
+    await writeStatus(jobId, status, dataDir);
+  });
 
   for (let index = 0; index < job.segments.length; index += 1) {
     const segment = job.segments[index];

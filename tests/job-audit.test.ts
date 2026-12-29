@@ -102,3 +102,19 @@ test("replacement job stays queued when an earlier render finishes", async () =>
   expect(state.manifest?.segments[0].script).toBe("Second");
   expect(outcome).toBeInstanceOf(Error);
 });
+
+test("rerender clears terminal markers and previous results", async () => {
+  const dir = await scratch();
+  await createSample(dir);
+  await externalRender(dir);
+  const held = await holdRender(dir);
+  try {
+    const state = await getStatusSummary("sample", dir);
+    expect(state.status.status).toBe("rendering");
+    expect(state.done || state.failed).toBe(false);
+    expect(state.manifest?.segments).toEqual([]);
+  } finally {
+    held.release();
+    await held.result;
+  }
+});
