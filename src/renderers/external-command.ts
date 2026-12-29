@@ -160,6 +160,7 @@ export class ExternalTakes {
         if (!(await lstat(marker)).isFile() || await readFile(marker, "utf8") !== String(inode)) continue;
         // Only one concurrent collector can claim this directory.
         await unlink(marker);
+        // Retiring a take removes everything in its folder, including user-added files.
         await rm(dir, { recursive: true });
       } catch {
         // Already collected or no longer accessible.
