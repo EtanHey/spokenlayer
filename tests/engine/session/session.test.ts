@@ -742,6 +742,28 @@ test("BIND-03: waiting bound clock fault fails only the waiter", async () => {
   expect(h.events().filter(e => e.type === "error")).toMatchObject([{ code: "HOST_CALLBACK_FAILED", phase: "synthesize", session_id: "session-1-2" }]);
   expect(h.events().filter(e => e.type === "outcome")).toMatchObject([{ session_id: "session-1-1", playback: { reason: "stop_preparing" } }, { session_id: "session-1-2", generation: { status: "failed" }, playback: { reason: "synth_failed" } }]);
 });
+test("all_speech cancels the waiting timer of a read stopped through another session", async () => {
+  const h = harness();
+  h.backend.synthesizeRequest = () => new Promise(() => {});
+  h.session.send(request); await turn(); h.stop(); await turn();
+  // The first synthesis ignores abort, so the queued read needs its own waiting timer.
+  const schedule = h.clock.schedule.bind(h.clock);
+  let waiting = false;
+  h.clock.schedule = (ms, callback) => {
+    waiting = true;
+    const cancel = schedule(ms, callback);
+    return () => { waiting = false; cancel(); };
+  };
+  h.session.send(queued); await turn();
+  h.clock.schedule = schedule;
+  expect(waiting).toBe(true);
+  h.session.send({ ...request, request_id: "req-three", idempotency_key: "key-three" });
+  h.session.send({ protocol: "nl.engine/1", type: "control", command_id: "stop-all", session_id: "session-1-3",
+    op: "stop", args: { scope: "all_speech", reason: "stop" } });
+  await turn();
+  expect(h.events().some(e => e.type === "outcome" && e.session_id === "session-1-2")).toBe(true);
+  expect(waiting).toBe(false);
+});
 test("a spared read starts when all_speech stops its parked predecessor via another read", async () => {
   const h = pacing(1);
   h.session.send(request); await h.tick();
