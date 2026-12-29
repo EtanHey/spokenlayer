@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { normalizeForSpeech } from "../src/text-normalize.js";
@@ -79,7 +79,11 @@ test("take cache receipts replace stale state atomically and can be cleared", as
   writeFileSync(receiptPath, '{"version":0,"cacheKey":"stale"}\n');
 
   try {
+    // A reader holding the old inode must never see an in-place rewrite.
+    const previous = path.join(dataDir, "previous.json");
+    linkSync(receiptPath, previous);
     await writeTakeCacheReceipt(output, cacheKey, { cacheEnabled: false });
+    expect(readFileSync(previous, "utf8")).toBe('{"version":0,"cacheKey":"stale"}\n');
     expect(await Bun.file(receiptPath).json()).toEqual({
       version: 1,
       cacheKey,
