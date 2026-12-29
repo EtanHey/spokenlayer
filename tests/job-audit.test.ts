@@ -247,6 +247,49 @@ test("no output cannot reuse an earlier recording", async () => {
 });
 
 
+test.each(["external-command", "fake"])("a late writer after timeout cannot change a successful %s retry", async (renderer) => {
+  const dir = await scratch();
+  const release = join(dir, "release");
+  const finished = join(dir, "finished");
+  await createSample(dir);
+  // The runner's child keeps its pipes and waits until the replacement is published.
+  const attempt = renderJob("sample", dir, { qwen: {}, external: {
+    command: "/bin/sh", output_ext: "mp3", timeout_ms: 250,
+    args: ["-c", `
+      (
+        n=0
+        while [ ! -f "$2" ]; do
+          n=$((n + 1))
+          [ "$n" -lt 150 ] || exit 1
+          sleep 0.02
+        done
+        printf stale > "$1" && printf finished > "$3"
+      ) &
+      exec sleep 3
+    `, "runner", "{output_path}", release, finished],
+  } });
+  try {
+    await expect(attempt).rejects.toThrow("timed out");
+    await createJobFromPayload({
+      job_id: "sample", renderer, voice_profile: "sample", segments: [{ title: "Intro", script: "Second" }],
+    }, dir);
+    await renderJob("sample", dir, { qwen: {}, external: {
+      command: process.execPath, output_ext: "mp3", audio_duration_probe: async () => 1,
+      args: ["-e", 'require("node:fs").writeFileSync(process.argv[1], "current")', "{output_path}"],
+    } });
+  } finally {
+    await writeFile(release, "go");
+  }
+  const deadline = performance.now() + 1500;
+  while (!await Bun.file(finished).exists() && performance.now() < deadline) await Bun.sleep(10);
+  expect(await readFile(finished, "utf8")).toBe("finished");
+  const state = await getStatusSummary("sample", dir);
+  expect(state.done).toBe(true);
+  const segment = state.manifest!.segments[0];
+  expect(segment.script).toBe("Second");
+  expect(await readFile(segment.audio_path, "utf8")).toBe(renderer === "fake" ? "placeholder fake narration audio" : "current");
+});
+
 test("timeout bounds a renderer that ignores SIGTERM", async () => {
   const dir = await scratch();
   const started = join(dir, "started");

@@ -124,6 +124,10 @@ async function runCommand(
 const FINISHED = ".spokenlayer-take-finished";
 type Take = { dir: string; identity: string };
 
+function externalRoot(artifactsDir: string, segmentId: string): string {
+  return path.join(resolveWithinRoot(artifactsDir, "segments", segmentId), "external");
+}
+
 async function takeIdentity(dir: string): Promise<string | undefined> {
   const info = await lstat(dir, { bigint: true });
   if (!info.isDirectory() || info.ino === 0n) return;
@@ -141,7 +145,7 @@ export class ExternalTakes {
     const identity = await takeIdentity(take);
     if (!identity) return;
     const jobDir = await realpath(path.dirname(artifactsDir));
-    const root = path.join(jobDir, path.basename(artifactsDir), "segments", segmentId);
+    const root = externalRoot(path.join(jobDir, path.basename(artifactsDir)), segmentId);
     const dir = path.join(root, path.basename(take));
     if (await realpath(take) !== dir) return;
     this.created.push({ dir, identity });
@@ -193,11 +197,15 @@ export async function renderSegment(
   }
 
   const normalizedScript = normalizeForSpeech(segment.script);
-  let artifactsRoot = resolveWithinRoot(options.artifactsDir, "segments", segmentId);
+  let artifactsRoot = externalRoot(options.artifactsDir, segmentId);
   const outputExt = safeOutputExt(config.output_ext);
-  await mkdir(artifactsRoot, { recursive: true });
-  // Keep previous takes and their sidecars together. A rerun must supply its own output.
-  if (await fileExists(resolveWithinRoot(artifactsRoot, `${segmentId}.${outputExt}`))) {
+  // Only the attempt that creates this directory may use it directly. Even an
+  // empty directory can have a timed-out writer, so retries get their own take.
+  await mkdir(path.dirname(artifactsRoot), { recursive: true });
+  try {
+    await mkdir(artifactsRoot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     artifactsRoot = await mkdtemp(resolveWithinRoot(artifactsRoot, "take-"));
     await options.takes?.track(options.artifactsDir, segmentId, artifactsRoot).catch(() => {});
   }
