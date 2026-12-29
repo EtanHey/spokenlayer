@@ -427,7 +427,8 @@ function parseScriptSegments(scriptText: string): ScriptSegment[] {
 function normalizeForCompare(value: string): string {
   return value.toLowerCase()
     .replace(/’/g, "'")
-    .replace(/([\p{L}\p{N}][-–—])\s+(?=[\p{L}\p{N}])/gu, "$1")
+    .replace(/([\p{L}\p{N}])\s*([-–—])\s*(?=[\p{L}\p{N}])/gu, "$1$2")
+    .replace(/(\p{N})–(?=\p{N})/gu, "$1-")
     .replace(/\s+/g, " ").trim();
 }
 

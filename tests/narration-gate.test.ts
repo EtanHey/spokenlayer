@@ -175,6 +175,20 @@ test("--script matches the full segment across cues and rejects a changed or mis
   expect(checkDisplay(display(""), script).status).toBe("FAIL");
 });
 
+for (const length of [2, 26]) {
+  test(`display tolerates dash typography but preserves words and numbers at length ${length}`, () => {
+    const prefix = "word ".repeat(length - 2);
+    const script = `## Segment c1q\n${prefix}well-known 3-5.`;
+    const compare = (text: string) => checkDisplay(tinyHtml(prefix + text, []), script).status;
+    expect(compare("well-known 3–5.")).toBe("PASS");
+    expect(compare("well - known 3-5.")).toBe("PASS");
+    expect(compare("well - known 3 – 6.")).toBe("FAIL");
+    expect(compare("well - known 3.")).toBe("FAIL");
+    expect(compare("well - unknown 3–5.")).toBe("FAIL");
+    expect(compare("well 3–5.")).toBe("FAIL");
+  });
+}
+
 for (const [written, cues, expected] of [
   ["now—then", ["now—", "then"], "PASS"],
   ["Mary-Kate", ["Mary-", "Kate"], "PASS"],
