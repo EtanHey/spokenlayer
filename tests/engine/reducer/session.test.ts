@@ -151,6 +151,7 @@ test("A1: previous player exits settle in both orders with distinct and reused i
     const r = reduce(run(s, ...(spawnFirst ? [spawn, spawn] : [exit])), spawnFirst ? exit : spawn);
     expect(r.effects.some(e => e.kind === "emit" && e.event.type === "error")).toBe(false);
     expect(view(r.state).playback).toBe(status === "failed" ? "player_failed" : null);
+    if (status === "failed") expect(view(r.state).outcome?.stopped_at_ms).toBe(10);
     if (spawnFirst) expect(view(r.state).previous).toBeNull();
   }
 });
@@ -291,7 +292,8 @@ test("exhaustive: I01 I02 I03 I04 and guards through depth 4 with two-piece sess
     frontier = next;
   }
   console.log(`exhaustive depth=4 alphabet=${alphabet.length} scripts=${scripts} visits=${visits} distinct=${distinct.size} wall_ms=${(performance.now() - start).toFixed(1)}`);
-  expect(visits).toBe(46613); expect(distinct.size).toBe(40762);
+  // A stale control receipt now distinguishes its position before vs after final exit.
+  expect(visits).toBe(46620); expect(distinct.size).toBe(40769);
   expect(scripts).toBe(7876923);
   expect(scripts).toBe(3 * (1 + alphabet.length + alphabet.length ** 2 + alphabet.length ** 3 + alphabet.length ** 4));
 }, 20000);

@@ -257,7 +257,6 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
         const previousExit = f.edge === "exited" && !moved && s.previous?.player_instance_id === f.player_instance_id && s.previous.piece_index === f.piece_index;
         if (previousExit) {
           s.previous = null;
-          if (f.exit?.status === "failed") { stop("stop"); s.playback = "player_failed"; }
         } else {
           const next = f.piece_index === s.current.piece_index + 1;
           const restart = f.piece_index === s.current.piece_index && (f.player_instance_id === s.current.player_instance_id || f.control_epoch > s.job_epoch);
@@ -269,12 +268,14 @@ export function reduce(state: State, input: Input): { state: State; effects: Eff
           if (f.piece_index !== s.current.piece_index) return { state, effects: [] };
           if (moved) s.previous = null;
           if (engine.epoch_authority === "host") { if (s.current.control_epoch !== f.control_epoch) s.current = { ...s.current, control_epoch: f.control_epoch }; s.job_epoch = f.control_epoch; }
-        if (f.edge === "first_sample" && s.delivered.some(p => p.index === f.piece_index)) s.started = true;
+          if (f.edge === "first_sample" && s.delivered.some(p => p.index === f.piece_index)) s.started = true;
+        }
         if (f.edge === "exited" && f.exit) {
           // I04 / Feedback: natural EOF requires actual start and ALL delivered pieces.
-          if (f.exit.status === "completed" && s.started && s.delivered.length === s.plan.pieces.length && f.piece_index === s.plan.pieces.at(-1)?.index) { s.eof = true; s.playback = "completed"; }
+          if (!previousExit && f.exit.status === "completed" && s.started && s.delivered.length === s.plan.pieces.length && f.piece_index === s.plan.pieces.at(-1)?.index) { s.eof = true; s.playback = "completed"; }
           else if (f.exit.status === "failed") { stop("stop"); s.playback = "player_failed"; }
-        }
+          // Only an accepted terminal exit replaces the seek position, even if earlier.
+          if (s.playback !== null) s.current = { ...s.current, audio_ms: Math.max(0, Math.min(f.exit.stopped_at_ms, s.known_ms)) };
         }
       }
     }
