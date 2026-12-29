@@ -152,7 +152,7 @@ for (const mode of ["http", "malformed", "timeout"] satisfies Mode[]) for (const
     } finally { await f.close(); }
   }, 30000);
 }
-test("named profile keeps absent-field flags and overrides them when daemon and token are set", async () => {
+test("named profile supplies endpoint and auth only when flags are absent", async () => {
   const cli = await fixture(); const selected = await fixture();
   try {
     await wrappers(cli.root); await profile(cli);
@@ -167,7 +167,12 @@ test("named profile keeps absent-field flags and overrides them when daemon and 
     await writeFile(file, full.replace(cli.url, selected.url).replace(`${cli.root}/auth`, `${selected.root}/auth`));
     const overridden = await runner(cli, args);
     expect(overridden.code, overridden.stderr).toBe(0);
-    expect(cli.requests).toHaveLength(1); expect(selected.requests).toHaveLength(1);
+    expect(cli.requests).toHaveLength(2); expect(selected.requests).toHaveLength(0);
+    expect(cli.requests[1]).toMatchObject({ url: `${cli.url}/synthesize`, headers: { authorization: "Bearer synthetic-token" } });
+    const profileOnly = await runner(cli, ["--text", "Hello", "--output", path.join(cli.root, "out.wav"),
+      "--reference", "compat-voice", "--no-cache"]);
+    expect(profileOnly.code, profileOnly.stderr).toBe(0);
+    expect(cli.requests).toHaveLength(2); expect(selected.requests).toHaveLength(1);
     expect(selected.requests[0]).toMatchObject({ url: `${selected.url}/synthesize`, headers: { authorization: "Bearer profile-token" } });
     expect(JSON.parse(await readFile(path.join(cli.root, "out.wav.cache.json"), "utf8")).cacheEnabled).toBe(false);
   } finally { await cli.close(); await selected.close(); }
