@@ -363,15 +363,20 @@ function checkDisplay(
       // The display the audience reads is the concatenation of the cleaned
       // teleprompter text fields. Normalize once for tolerant substring tests.
       const displayNorm = normalizeForCompare(texts.join(" "));
+      const parts = segments.map(seg => normalizeForCompare(seg.text));
+      // Normalized parts contain no newlines. Keep their boundaries while
+      // folding ranges such as "3" / "–5" with the same context as the cues.
+      const joined = foldNumericDashes(parts.join("\n")).split("\n");
       const missing: string[] = [];
       let cursor = 0;
-      for (const seg of segments) {
-        const text = normalizeForCompare(seg.text);
-        let start = displayNorm.indexOf(text, cursor);
-        // A prefix of a different number or a suffix of a different word
-        // cannot satisfy this segment. Keep looking for a complete match.
-        while (start !== -1 && (insideWord(displayNorm, start) || insideWord(displayNorm, start + text.length))) {
-          start = displayNorm.indexOf(text, start + 1);
+      for (const [i, seg] of segments.entries()) {
+        const text = parts[i];
+        let start = findSegment(displayNorm, text, cursor);
+        // A caption between segments can leave the original dash intact.
+        // Consume the earliest complete match in either spelling.
+        if (joined[i] !== text) {
+          const alternate = findSegment(displayNorm, joined[i], cursor);
+          if (alternate !== -1 && (start === -1 || alternate < start)) start = alternate;
         }
         if (start === -1) {
           missing.push(`${seg.id}: ${truncate(seg.text, 72)}`);
@@ -398,10 +403,29 @@ function checkDisplay(
   return { name: "DISPLAY==SCRIPT", status, lines };
 }
 
+function findSegment(display: string, text: string, cursor: number): number {
+  let start = display.indexOf(text, cursor);
+  while (start !== -1 && (insideWord(display, start) || insideWord(display, start + text.length))) {
+    start = display.indexOf(text, start + 1);
+  }
+  return start;
+}
+
+function foldNumericDashes(value: string): string {
+  return value.replace(/(\p{N}\n?)–(?=\n?\p{N})/gu, "$1-");
+}
+
 function insideWord(display: string, offset: number): boolean {
   const adjacent = /(?<=[\p{L}\p{N}])(?=[\p{L}\p{N}])/uy;
   adjacent.lastIndex = offset;
-  return adjacent.test(display);
+  if (adjacent.test(display)) return true;
+
+  // Neither side of an internal apostrophe or numeric separator is a break.
+  // Quotes and sentence stops still delimit a complete word or number.
+  const apostrophe = /(?<=\p{L})(?='\p{L})|(?<=\p{L}')(?=\p{L})/uy;
+  const numericSeparator = /(?<=\p{Nd})(?=[.,:]\p{Nd})|(?<=\p{Nd}[.,:])(?=\p{Nd})/uy;
+  apostrophe.lastIndex = numericSeparator.lastIndex = offset;
+  return apostrophe.test(display) || numericSeparator.test(display);
 }
 
 function escapeRegExp(value: string): string {
@@ -440,11 +464,10 @@ function parseScriptSegments(scriptText: string): ScriptSegment[] {
  * substitutions.
  */
 function normalizeForCompare(value: string): string {
-  return value.toLowerCase()
+  return foldNumericDashes(value.toLowerCase()
     .replace(/’/g, "'")
     .replace(/\s*([-–—])\s*/gu, "$1")
-    .replace(/(\p{N})–(?=\p{N})/gu, "$1-")
-    .replace(/\s+/g, " ").trim();
+    .replace(/\s+/g, " ").trim());
 }
 
 // ---- ffmpeg helpers --------------------------------------------------------

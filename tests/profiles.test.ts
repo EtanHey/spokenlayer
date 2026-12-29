@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, test } from "bun:test";
+import { withEnv } from "./compat/harness.js";
 
 import { externalCommandConfigFromProfile, findProfile, parseProfilesYaml, qwenConfigFromProfile } from "../src/profiles.js";
 import { createJobFromPayload, getRendererConfigForVoiceProfile } from "../src/service.js";
@@ -10,12 +11,12 @@ function createTempDir(): string {
   return mkdtempSync(path.join(os.tmpdir(), "narrationlayer-profiles-"));
 }
 
-function clearReferenceOverrides() {
+function clearQwenOverrides() {
   const saved = new Map<string, string | undefined>();
-  for (const key of [
-    "SPOKENLAYER_QWEN3_REFERENCE_CLIP", "NARRATIONLAYER_QWEN3_REFERENCE_CLIP",
-    "SPOKENLAYER_QWEN3_REFERENCE_CLIPS", "NARRATIONLAYER_QWEN3_REFERENCE_CLIPS",
-  ]) {
+  const keys = new Set(Object.keys(process.env).filter(key => /^(SPOKENLAYER|NARRATIONLAYER)_QWEN3_/.test(key)));
+  // The provenance test sets this one even if it was absent on entry.
+  keys.add("NARRATIONLAYER_QWEN3_REFERENCE_CLIP");
+  for (const key of keys) {
     saved.set(key, process.env[key]);
     delete process.env[key];
   }
@@ -27,7 +28,7 @@ function clearReferenceOverrides() {
   };
 }
 
-test("local profile overlay can select a local renderer without hardcoding profile names", async () => {
+async function checkLocalProfileOverlay() {
   const dataDir = createTempDir();
   const profileDir = createTempDir();
   const previousProfilesFile = process.env.SPOKENLAYER_PROFILES_FILE;
@@ -64,7 +65,7 @@ test("local profile overlay can select a local renderer without hardcoding profi
   process.env.SPOKENLAYER_PROFILES_FILE = profilesPath;
   process.env.SPOKENLAYER_DATA_DIR = dataDir;
 
-  const restoreReferences = clearReferenceOverrides();
+  const restoreOverrides = clearQwenOverrides();
   try {
     const created = await createJobFromPayload({
       job_id: "local-profile-job",
@@ -94,7 +95,7 @@ test("local profile overlay can select a local renderer without hardcoding profi
       reference_text: "local reference text",
     });
   } finally {
-    restoreReferences();
+    restoreOverrides();
     if (previousProfilesFile === undefined) {
       delete process.env.SPOKENLAYER_PROFILES_FILE;
     } else {
@@ -108,7 +109,30 @@ test("local profile overlay can select a local renderer without hardcoding profi
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(profileDir, { recursive: true, force: true });
   }
-});
+}
+
+test("local profile overlay can select a local renderer without hardcoding profile names", checkLocalProfileOverlay);
+
+for (const prefix of ["SPOKENLAYER_", "NARRATIONLAYER_"]) {
+  test(`local profile overlay isolates and restores ${prefix}QWEN3 overrides`, async () => {
+    const overrides = {
+      [prefix + "QWEN3_REFERENCE_TEXT"]: "synthetic override",
+      [prefix + "QWEN3_TIMEOUT_MS"]: "4567",
+      [prefix + "QWEN3_PAUSE_STRATEGY"]: "none",
+      [prefix + "QWEN3_MAX_CHUNK_RETRIES"]: "4",
+    };
+    await withEnv({
+      SPOKENLAYER_QWEN3_REFERENCE_TEXT: undefined,
+      SPOKENLAYER_QWEN3_TIMEOUT_MS: undefined,
+      SPOKENLAYER_QWEN3_PAUSE_STRATEGY: undefined,
+      SPOKENLAYER_QWEN3_MAX_CHUNK_RETRIES: undefined,
+      ...overrides,
+    }, async () => {
+      await checkLocalProfileOverlay();
+      for (const [key, value] of Object.entries(overrides)) expect(process.env[key]).toBe(value);
+    });
+  });
+}
 
 test("profile parser keeps render list values inside the render section", () => {
   const profiles = parseProfilesYaml(`profiles:
@@ -285,7 +309,7 @@ test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
   writeFileSync(profilesPath, profileYaml);
   process.env.SPOKENLAYER_PROFILES_FILE = profilesPath;
 
-  const restoreReferences = clearReferenceOverrides();
+  const restoreOverrides = clearQwenOverrides();
   try {
     const profiles = parseProfilesYaml(profileYaml, profilesPath);
     expect(qwenConfigFromProfile(profiles[0])).toMatchObject({
@@ -317,7 +341,7 @@ test("Qwen3 profiles surface voice-SSOT provenance fields", async () => {
     } else {
       process.env.SPOKENLAYER_PROFILES_FILE = previousProfilesFile;
     }
-    restoreReferences();
+    restoreOverrides();
     rmSync(profileDir, { recursive: true, force: true });
   }
 });
