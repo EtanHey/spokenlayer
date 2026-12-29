@@ -45,6 +45,31 @@ test("mutation gate: compile failure does not reach the named test", () => scrat
   await expect(runMutation({ ...named(), after: "value = ;" }, cwd)).rejects.toThrow("did not reach the named test");
   await unchanged(cwd);
 }));
+for (const [scenario, body, flips] of [
+  ["pass beside fail-to-skip", `for (const i of [0, 1]) {
+    const register = i === 1 && value === 1 ? test.skip : test;
+    register("selected", () => expect(i === 0 || value === 1).toBe(true));
+  }`, false],
+  ["duplicate only in mutant", `for (let i = 0; i < value; i++) test("selected", () => expect(value).toBe(1));`, false],
+  ["duplicate only on restoration", `for (let i = 0; i < 3 - value; i++) test("selected", () => expect(value).toBe(1));`, false],
+  ["distinct names on one line", `for (const i of [0, 1]) test("selected " + i, () => expect(i === 0 || value === 1).toBe(true));`, true],
+  ["one selected test", `test("selected", () => expect(value).toBe(1));`, true],
+  ["a unique flip beside duplicates", `for (const i of [0, 1]) test("selected", () => expect(i).toBeLessThan(2));
+    test("selected flip", () => expect(value).toBe(1));`, true],
+] as const) {
+  test(`mutation gate: pattern proof with ${scenario}`, () => scratch(async cwd => {
+    const dir = path.join(cwd, "tests/compat");
+    await mkdir(dir, { recursive: true });
+    await fixture(dir, body);
+    const row: MutationRow = {
+      kind: "compat-pattern", name: "self", file: "tests/compat/value.ts",
+      before: "value = 1", after: "value = 2", pattern: "selected",
+    };
+    if (flips) await runMutation(row, cwd);
+    else await expect(runMutation(row, cwd)).rejects.toThrow("No selected test failed and then passed");
+    await unchanged(dir);
+  }));
+}
 const conformance = (caseId: string): MutationRow => ({
   kind: "conformance-case", name: "self", file: "value.ts", before: "value = 1", after: "value = 2",
   binding: "./value.ts", caseId,
