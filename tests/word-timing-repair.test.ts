@@ -2,6 +2,17 @@ import { expect, test } from "bun:test";
 
 import { normalizeWordTimingsForScript } from "../src/word-timing-repair.js";
 
+test("a decomposed script accent matches composed heard words like a composed script", () => {
+  const heard = [
+    { index: 0, word: "Café", start: 0, end: 0.5 },
+    { index: 1, word: "open", start: 0.5, end: 1 },
+  ];
+  const composed = normalizeWordTimingsForScript("Café open.", heard, 1);
+  expect(composed.repaired).toBe(false);
+  expect(normalizeWordTimingsForScript("Cafe\u0301 open.", heard, 1)).toEqual(composed);
+  expect(normalizeWordTimingsForScript("Cafe open.", heard, 1).repaired).toBe(true);
+});
+
 test("timing repair aligns split Whisper words to clean script words without even-splitting", () => {
   const result = normalizeWordTimingsForScript(
     "NarrationLayer ships one-line gates.",

@@ -18,7 +18,7 @@ import {
   writeManifest,
   writeStatus,
 } from "./job-store.js";
-import { renderSegment as renderExternalSegment } from "./renderers/external-command.js";
+import { ExternalTakes, renderSegment as renderExternalSegment } from "./renderers/external-command.js";
 import { renderSegment as renderFakeSegment } from "./renderers/fake.js";
 import { renderSegment as renderQwenSegment } from "./pipelines/job-render/index.js";
 import {
@@ -173,7 +173,12 @@ function payloadHasRenderer(payload: unknown): boolean {
 // MCP handles requests concurrently. Keep replacement and publication ordered,
 // without holding a queue slot while an external renderer runs.
 const updates = new Map<string, Promise<void>>();
-const rendering = new Set<string>();
+type JobGeneration = { ino: bigint; ctimeNs: bigint };
+const rendering = new Map<string, JobGeneration>();
+
+function sameGeneration(a: JobGeneration, b: JobGeneration): boolean {
+  return a.ino === b.ino && a.ctimeNs === b.ctimeNs;
+}
 
 async function updateJob<T>(key: string, update: () => Promise<T>): Promise<T> {
   const previous = updates.get(key);
@@ -269,25 +274,43 @@ export async function renderJob(
   config?: RendererRuntimeConfig,
 ): Promise<RenderJobResult> {
   const key = pathsForJob(jobId, dataDir).jobPath;
-  if (rendering.has(key)) throw new Error(`Job already rendering: ${jobId}`);
-  rendering.add(key);
+  // initializeJob atomically replaces job.json even for identical payloads.
+  const generation = await updateJob(key, async () => {
+    if (!(await fileExists(key))) throw new Error(`Job not found: ${jobId}`);
+    const current = await stat(key, { bigint: true });
+    const active = rendering.get(key);
+    if (active) {
+      if (!sameGeneration(active, current)) {
+        throw new Error(`Replaced render is still stopping for job ${jobId}. Try again.`);
+      }
+      throw new Error(`Job already rendering: ${jobId}`);
+    }
+    rendering.set(key, current);
+    return current;
+  });
+  const takes = new ExternalTakes();
+  let published = false;
   try {
-    return await renderCurrentJob(jobId, dataDir, config);
+    const result = await renderCurrentJob(jobId, dataDir, generation, takes, config);
+    published = true;
+    return result;
   } finally {
+    await takes.finish(published);
     rendering.delete(key);
   }
 }
 
-async function renderCurrentJob(jobId: string, dataDir: string, config?: RendererRuntimeConfig): Promise<RenderJobResult> {
+async function renderCurrentJob(
+  jobId: string,
+  dataDir: string,
+  generation: JobGeneration,
+  takes: ExternalTakes,
+  config?: RendererRuntimeConfig,
+): Promise<RenderJobResult> {
   const paths = pathsForJob(jobId, dataDir);
-  // initializeJob atomically replaces job.json even for identical payloads.
-  const generation = await updateJob(paths.jobPath, async () => {
-    if (!(await fileExists(paths.jobPath))) throw new Error(`Job not found: ${jobId}`);
-    return stat(paths.jobPath, { bigint: true });
-  });
   const publish = (write: () => Promise<void>) => updateJob(paths.jobPath, async () => {
     const current = await stat(paths.jobPath, { bigint: true });
-    if (generation.ino !== current.ino || generation.ctimeNs !== current.ctimeNs) {
+    if (!sameGeneration(generation, current)) {
       throw new Error(`Job replaced during rendering: ${jobId}`);
     }
     await write();
@@ -362,6 +385,7 @@ async function renderCurrentJob(jobId: string, dataDir: string, config?: Rendere
           segment.id,
           segment,
           {
+            takes,
             artifactsDir: manifest.artifacts_dir,
             dataDir,
             jobId: job.job_id,

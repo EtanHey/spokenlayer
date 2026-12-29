@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { resolveWithinRoot } from "../path-safety.js";
 
 import { probeAudioDurationSeconds } from "../audio.js";
@@ -120,10 +121,58 @@ async function runCommand(
   });
 }
 
+const FINISHED = ".spokenlayer-take-finished";
+
+// A partial manifest can disappear and then be published again by another process.
+// Only collect takes whose owner had already stopped publishing before our render.
+export class ExternalTakes {
+  private created: string[] = [];
+  private retired: Array<{ dir: string; inode: bigint }> = [];
+
+  async track(artifactsDir: string, segmentId: string, take: string) {
+    const jobDir = await realpath(path.dirname(artifactsDir));
+    const root = path.join(jobDir, path.basename(artifactsDir), "segments", segmentId);
+    if (await realpath(take) !== path.join(root, path.basename(take))) return;
+    this.created.push(path.join(root, path.basename(take)));
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^take-[a-zA-Z0-9]{6}$/.test(entry.name)) continue;
+      const dir = path.join(root, entry.name);
+      const marker = await lstat(path.join(dir, FINISHED)).catch(() => null);
+      if (marker?.isFile()) this.retired.push({ dir, inode: (await lstat(dir, { bigint: true })).ino });
+    }
+  }
+
+  async finish(published: boolean) {
+    // No later publication by this job can refer to these takes. Cleanup is best
+    // effort and must never turn a successful render into a failure.
+    for (const dir of this.created) {
+      if (await realpath(dir).catch(() => null) !== dir) continue;
+      const take = await lstat(dir, { bigint: true }).catch(() => null);
+      if (take) await writeFile(path.join(dir, FINISHED), String(take.ino), { flag: "wx" }).catch(() => {});
+    }
+    if (!published) return;
+    for (const { dir, inode } of this.retired) {
+      try {
+        if (await realpath(dir) !== dir) continue;
+        const marker = path.join(dir, FINISHED);
+        if ((await lstat(dir, { bigint: true })).ino !== inode) continue;
+        // A copied take also carries the marker, but has its own directory inode.
+        if (!(await lstat(marker)).isFile() || await readFile(marker, "utf8") !== String(inode)) continue;
+        // Only one concurrent collector can claim this directory.
+        await unlink(marker);
+        // Retiring a take removes everything in its folder, including user-added files.
+        await rm(dir, { recursive: true });
+      } catch {
+        // Already collected or no longer accessible.
+      }
+    }
+  }
+}
+
 export async function renderSegment(
   segmentId: string,
   segment: NormalizedNarrationSegment,
-  options: RenderSegmentOptions,
+  options: RenderSegmentOptions & { takes?: ExternalTakes },
   config: ExternalCommandConfig = {},
 ): Promise<RenderManifestSegment> {
   if (!config.command) {
@@ -137,6 +186,7 @@ export async function renderSegment(
   // Keep previous takes and their sidecars together. A rerun must supply its own output.
   if (await fileExists(resolveWithinRoot(artifactsRoot, `${segmentId}.${outputExt}`))) {
     artifactsRoot = await mkdtemp(resolveWithinRoot(artifactsRoot, "take-"));
+    await options.takes?.track(options.artifactsDir, segmentId, artifactsRoot).catch(() => {});
   }
   const audioPath = resolveWithinRoot(artifactsRoot, `${segmentId}.${outputExt}`);
   const wordsPath = resolveWithinRoot(artifactsRoot, "words.json");
