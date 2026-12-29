@@ -24,7 +24,7 @@ async function runNarrationLayer(args: string[], dataDir: string): Promise<strin
     cwd: repoRoot(),
     env: {
       ...process.env,
-      NARRATIONLAYER_DATA_DIR: dataDir,
+      SPOKENLAYER_DATA_DIR: dataDir,
     },
     stdout: "pipe",
     stderr: "pipe",

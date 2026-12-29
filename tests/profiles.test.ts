@@ -14,7 +14,7 @@ test("local profile overlay can select a local renderer without hardcoding profi
   const dataDir = createTempDir();
   const profileDir = createTempDir();
   const previousProfilesFile = process.env.NARRATIONLAYER_PROFILES_FILE;
-  const previousDataDir = process.env.NARRATIONLAYER_DATA_DIR;
+  const previousDataDir = process.env.SPOKENLAYER_DATA_DIR;
   const profilesPath = path.join(profileDir, "profiles.local.yaml");
   writeFileSync(
     profilesPath,
@@ -45,7 +45,7 @@ test("local profile overlay can select a local renderer without hardcoding profi
 `,
   );
   process.env.NARRATIONLAYER_PROFILES_FILE = profilesPath;
-  process.env.NARRATIONLAYER_DATA_DIR = dataDir;
+  process.env.SPOKENLAYER_DATA_DIR = dataDir;
 
   try {
     const created = await createJobFromPayload({
@@ -82,9 +82,9 @@ test("local profile overlay can select a local renderer without hardcoding profi
       process.env.NARRATIONLAYER_PROFILES_FILE = previousProfilesFile;
     }
     if (previousDataDir === undefined) {
-      delete process.env.NARRATIONLAYER_DATA_DIR;
+      delete process.env.SPOKENLAYER_DATA_DIR;
     } else {
-      process.env.NARRATIONLAYER_DATA_DIR = previousDataDir;
+      process.env.SPOKENLAYER_DATA_DIR = previousDataDir;
     }
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(profileDir, { recursive: true, force: true });
@@ -166,7 +166,7 @@ test("speaker aliases resolve to the latest accepted canonical profile", async (
   const dataDir = createTempDir();
   const profileDir = createTempDir();
   const previousProfilesFile = process.env.NARRATIONLAYER_PROFILES_FILE;
-  const previousDataDir = process.env.NARRATIONLAYER_DATA_DIR;
+  const previousDataDir = process.env.SPOKENLAYER_DATA_DIR;
   const profilesPath = path.join(profileDir, "profiles.local.yaml");
   writeFileSync(
     profilesPath,
@@ -201,7 +201,7 @@ test("speaker aliases resolve to the latest accepted canonical profile", async (
 `,
   );
   process.env.NARRATIONLAYER_PROFILES_FILE = profilesPath;
-  process.env.NARRATIONLAYER_DATA_DIR = dataDir;
+  process.env.SPOKENLAYER_DATA_DIR = dataDir;
 
   try {
     const profile = await findProfile("theo");
@@ -232,9 +232,9 @@ test("speaker aliases resolve to the latest accepted canonical profile", async (
       process.env.NARRATIONLAYER_PROFILES_FILE = previousProfilesFile;
     }
     if (previousDataDir === undefined) {
-      delete process.env.NARRATIONLAYER_DATA_DIR;
+      delete process.env.SPOKENLAYER_DATA_DIR;
     } else {
-      process.env.NARRATIONLAYER_DATA_DIR = previousDataDir;
+      process.env.SPOKENLAYER_DATA_DIR = previousDataDir;
     }
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(profileDir, { recursive: true, force: true });

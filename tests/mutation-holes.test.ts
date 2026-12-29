@@ -59,7 +59,7 @@ test(`mutation 12: default absolute cap at ${seconds} seconds`, async () => {
 
 async function cli(root: string, args: string[]): Promise<string> {
   const proc = Bun.spawn(["bun", "run", "narrationlayer", ...args], {
-    env: { ...process.env, NARRATIONLAYER_DATA_DIR: root }, stdout: "pipe", stderr: "pipe",
+    env: { ...process.env, SPOKENLAYER_DATA_DIR: root }, stdout: "pipe", stderr: "pipe",
   });
   const [out, err, code] = await Promise.all([
     new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
@@ -77,7 +77,7 @@ test("mutation 25: watch polls a rendered job and reports terminal status", asyn
     const id = output.match(/Job ID:\s*([A-Za-z0-9._-]+)/)?.[1];
     if (!id) throw new Error("Missing job id");
     const watch = Bun.spawn([process.execPath, "run", "narrationlayer", "watch", id], {
-      env: { ...process.env, NARRATIONLAYER_DATA_DIR: root }, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, SPOKENLAYER_DATA_DIR: root }, stdout: "pipe", stderr: "pipe",
     });
     const timer = setTimeout(() => watch.kill(), 8000);
     try {

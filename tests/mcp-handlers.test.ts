@@ -15,9 +15,9 @@ function parseMcpText<T = Record<string, unknown>>(result: Record<string, unknow
 }
 
 test("MCP handlers create, render, poll status, fetch result, and list jobs", async () => {
-  const previousDataDir = process.env.NARRATIONLAYER_DATA_DIR;
+  const previousDataDir = process.env.SPOKENLAYER_DATA_DIR;
   const dataDir = createTempDir();
-  process.env.NARRATIONLAYER_DATA_DIR = dataDir;
+  process.env.SPOKENLAYER_DATA_DIR = dataDir;
 
   try {
     const created = parseMcpText(
@@ -62,9 +62,9 @@ test("MCP handlers create, render, poll status, fetch result, and list jobs", as
     expect(listed.jobs).toEqual(["mcp-job-1"]);
   } finally {
     if (previousDataDir === undefined) {
-      delete process.env.NARRATIONLAYER_DATA_DIR;
+      delete process.env.SPOKENLAYER_DATA_DIR;
     } else {
-      process.env.NARRATIONLAYER_DATA_DIR = previousDataDir;
+      process.env.SPOKENLAYER_DATA_DIR = previousDataDir;
     }
     rmSync(dataDir, { recursive: true, force: true });
   }
