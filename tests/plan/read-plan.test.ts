@@ -25,6 +25,13 @@ const fixtures = [shapes, "| Fruit | Color |\n| --- | --- |\n| Pear | Green |",
   "Title\n=====\n\nOther\n-----\n\nPick client/server.\nWrap   soft\nlines carefully.",
   "`-1 aa/bb c d e f`", "`1.2 aa/bb c d e f`",
   "# One\n---\n\n## Two\n\n### Three\n\n#### Four\n\nTail sentence."];
+test("list links named X retain their label without a checkbox or URL placeholder", () => {
+  for (const item of ["- [X](https://example.org)", "- [X][target]"]) {
+    expect(read(item).requests.map(r => r.text)).toEqual(["X."]);
+  }
+  expect(read("- [X] Gather pears").requests.map(r => r.text)).toEqual(["Gather pears, done."]);
+  expect(read("- [ ] Gather pears").requests.map(r => r.text)).toEqual(["Gather pears."]);
+});
 function partition(result: ReturnType<typeof read>) {
   const { plan, requests } = result;
   let cursor = 0, chunkIndex = 0;
