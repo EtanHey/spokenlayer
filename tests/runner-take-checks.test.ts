@@ -142,6 +142,7 @@ test("a second reader cannot hit an incomplete migration without hard links", as
       expect(reader).toMatchObject({ kind: "cache-hit", bytes: old.length });
       expect(await readFile(other)).toEqual(old);
       expect((await receipt(other)).cacheKey).toBe(first.cacheKey);
+      if (winner === undefined) throw new Error("the second reader did not publish a cache entry");
       expect((await fs.stat(path.join(low.cacheDir, `${first.cacheKey}.wav`))).ino).toBe(winner);
       expect(await readFile(low.output)).toEqual(old);
       expect(f.calls()).toBe(0);
