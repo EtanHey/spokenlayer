@@ -42,3 +42,10 @@ test("trimmed timings come from the delivered audio", async () => {
   const { words } = await Bun.file(result.words_path).json();
   expect(words[0].start).toBe(0.12);
 });
+
+import { normalizeWordTimingsForScript } from "../src/word-timing-repair.js";
+
+test("mixed script repair retains non-Latin words", () => {
+  const words = ["Hello", "שלום", "world"].map((word, index) => ({ word, index, start: index, end: index + 1 }));
+  expect(normalizeWordTimingsForScript("Hello שלום world", words, 3).words).toEqual(words);
+});
